@@ -19,7 +19,7 @@
 //	  "domain": "v.nitrogen.bond",
 //	  "publicKey": "66202ea8...fe39",
 //	  "resolver": "8.8.8.8",
-//	  "transport": "udp",
+//	  "transport": "udp", // udp, tcp, doh or dot
 //	  "recordTypes": ["TXT", "NULL", "CNAME"],
 //	  "socksAddr": "127.0.0.1:1080",
 //	  "connectTimeoutSeconds": 20
@@ -130,9 +130,9 @@ func parseConfig(configJSON string) (config, error) {
 		cfg.transport = defaultTransport
 	}
 	switch cfg.transport {
-	case "udp", "doh", "dot":
+	case "udp", "tcp", "doh", "dot":
 	default:
-		return config{}, fmt.Errorf("unsupported transport %q: must be udp, doh or dot", raw.Transport)
+		return config{}, fmt.Errorf("unsupported transport %q: must be udp, tcp, doh or dot", raw.Transport)
 	}
 
 	if cfg.domain == "" {
@@ -216,7 +216,7 @@ func parseConfig(configJSON string) (config, error) {
 //	     full URLs are kept, with /dns-query added when no path is given
 func normalizeResolver(transport, resolver string) (string, error) {
 	switch transport {
-	case "udp":
+	case "udp", "tcp":
 		return normalizeHostPort(resolver, "53")
 	case "dot":
 		return normalizeHostPort(resolver, "853")

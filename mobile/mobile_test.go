@@ -148,7 +148,7 @@ func TestParseConfigErrors(t *testing.T) {
 		{"missing key", `{"domain":"v.nitrogen.bond"}`},
 		{"bad key", `{"domain":"v.nitrogen.bond","publicKey":"xyz"}`},
 		{"short key", `{"domain":"v.nitrogen.bond","publicKey":"abcd"}`},
-		{"bad transport", `{` + base + `,"transport":"tcp"}`},
+		{"bad transport", `{` + base + `,"transport":"carrier-pigeon"}`},
 		{"unknown record type", `{` + base + `,"recordTypes":["txt","bogus"]}`},
 		{"udp resolver as URL", `{` + base + `,"transport":"udp","resolver":"https://dns.google/dns-query"}`},
 		{"resolver bad port", `{` + base + `,"resolver":"8.8.8.8:99999"}`},

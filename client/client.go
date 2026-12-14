@@ -64,6 +64,7 @@ type ResolverType string
 
 const (
 	ResolverTypeUDP ResolverType = "udp"
+	ResolverTypeTCP ResolverType = "tcp"
 	ResolverTypeDOT ResolverType = "dot"
 	ResolverTypeDOH ResolverType = "doh"
 )
@@ -95,7 +96,7 @@ type Resolver struct {
 // NewResolver creates a Resolver with the given type and address.
 func NewResolver(resolverType ResolverType, resolverAddr string) (Resolver, error) {
 	switch resolverType {
-	case ResolverTypeUDP, ResolverTypeDOT, ResolverTypeDOH:
+	case ResolverTypeUDP, ResolverTypeTCP, ResolverTypeDOT, ResolverTypeDOH:
 	default:
 		return Resolver{}, fmt.Errorf("unsupported resolver type: %s", resolverType)
 	}
@@ -332,6 +333,21 @@ func (t *Tunnel) InitiateResolverConnection() error {
 			t.forgedStats = forgedStats
 			t.resolverConn = conn
 		}
+		return nil
+
+	case ResolverTypeTCP:
+		// Plain DNS over TCP (RFC 7766): same length-prefixed framing as
+		// DoT, without TLS. Reuse TLSPacketConn with a plain dialer.
+		t.remoteAddr = turbotunnel.DummyAddr{}
+		dialTCPContext := func(ctx context.Context, network, addr string) (net.Conn, error) {
+			var d net.Dialer
+			return d.DialContext(ctx, network, addr)
+		}
+		conn, err := NewTLSPacketConn(r.ResolverAddr, dialTCPContext, t.effectivePacketQueueSize(), t.effectiveQueueOverflowMode())
+		if err != nil {
+			return err
+		}
+		t.resolverConn = conn
 		return nil
 
 	case ResolverTypeDOH:

@@ -315,24 +315,7 @@ func dnsResponsePayload(resp *dns.Message, domain dns.Name, rrType uint16) ([]by
 		return nil, false
 	}
 
-	var payload []byte
-	var err error
-	switch rrType {
-	case dns.RRTypeNULL:
-		payload, err = dns.DecodeRDataNULL(answer.Data)
-	case dns.RRTypeCAA:
-		payload, err = dns.DecodeRDataCAA(answer.Data)
-	case dns.RRTypeCNAME:
-		payload, err = dns.DecodeRDataCNAME(answer.Data, domain)
-	case dns.RRTypeNS:
-		payload, err = dns.DecodeRDataNS(answer.Data, domain)
-	case dns.RRTypeMX:
-		payload, err = dns.DecodeRDataMX(answer.Data, domain)
-	case dns.RRTypeSRV:
-		payload, err = dns.DecodeRDataSRV(answer.Data, domain)
-	default:
-		payload, err = dns.DecodeRDataTXT(answer.Data)
-	}
+	payload, err := dns.DecodeRDataForType(rrType, answer.Data, domain)
 	if err != nil {
 		return nil, false
 	}

@@ -783,36 +783,12 @@ func encodeResponsePayload(rec *record, data []byte, domain dns.Name) error {
 				Data:  chunk,
 			}
 		}
-	case dns.RRTypeNULL:
-		rec.Resp.Answer[0].Data = dns.EncodeRDataNULL(data)
-	case dns.RRTypeCAA:
-		rec.Resp.Answer[0].Data = dns.EncodeRDataCAA(data)
-	case dns.RRTypeCNAME:
-		rdata, err := dns.EncodeRDataCNAME(data, domain)
-		if err != nil {
-			return fmt.Errorf("EncodeRDataCNAME: %w", err)
-		}
-		rec.Resp.Answer[0].Data = rdata
-	case dns.RRTypeNS:
-		rdata, err := dns.EncodeRDataNS(data, domain)
-		if err != nil {
-			return fmt.Errorf("EncodeRDataNS: %w", err)
-		}
-		rec.Resp.Answer[0].Data = rdata
-	case dns.RRTypeMX:
-		rdata, err := dns.EncodeRDataMX(data, domain)
-		if err != nil {
-			return fmt.Errorf("EncodeRDataMX: %w", err)
-		}
-		rec.Resp.Answer[0].Data = rdata
-	case dns.RRTypeSRV:
-		rdata, err := dns.EncodeRDataSRV(data, domain)
-		if err != nil {
-			return fmt.Errorf("EncodeRDataSRV: %w", err)
-		}
-		rec.Resp.Answer[0].Data = rdata
 	default:
-		rec.Resp.Answer[0].Data = dns.EncodeRDataTXT(data)
+		rdata, err := dns.EncodeRDataForType(qtype, data, domain)
+		if err != nil {
+			return err
+		}
+		rec.Resp.Answer[0].Data = rdata
 	}
 	return nil
 }
@@ -1138,19 +1114,25 @@ func run(privkey []byte, domain dns.Name, upstream string, dnsConn net.PacketCon
 	// keep the UDP payload size under maxUDPPayload, even in the worst case
 	// of a maximum-length name in the query's Question section.
 	var maxEncodedPayload int
-	switch recordType {
-	case dns.RRTypeCNAME, dns.RRTypeNS, dns.RRTypeMX, dns.RRTypeSRV:
+	switch {
+	case dns.IsNameBasedRecordType(recordType):
 		maxEncodedPayload = computeMaxEncodedPayloadNameBased(domain)
-	case dns.RRTypeA:
+	case recordType == dns.RRTypeA:
 		maxEncodedPayload = computeMaxEncodedPayloadMultiRR(maxUDPPayload, 4)
-	case dns.RRTypeAAAA:
+	case recordType == dns.RRTypeAAAA:
 		maxEncodedPayload = computeMaxEncodedPayloadMultiRR(maxUDPPayload, 16)
-	case dns.RRTypeNULL:
-		maxEncodedPayload = computeMaxEncodedPayload(maxUDPPayload, dns.EncodeRDataNULL)
-	case dns.RRTypeCAA:
-		maxEncodedPayload = computeMaxEncodedPayload(maxUDPPayload, dns.EncodeRDataCAA)
+	case recordType == dns.RRTypeHINFO:
+		// Two character-strings: at most 510 payload bytes.
+		maxEncodedPayload = min(computeMaxEncodedPayload(maxUDPPayload, dns.EncodeRDataHINFO), 510)
 	default:
-		maxEncodedPayload = computeMaxEncodedPayload(maxUDPPayload, dns.EncodeRDataTXT)
+		encode := func(p []byte) []byte {
+			rdata, err := dns.EncodeRDataForType(recordType, p, domain)
+			if err != nil {
+				return p
+			}
+			return rdata
+		}
+		maxEncodedPayload = computeMaxEncodedPayload(maxUDPPayload, encode)
 	}
 	// 2 bytes accounts for a packet length prefix.
 	mtu := maxEncodedPayload - 2
@@ -1259,7 +1241,7 @@ Example:
 	flag.StringVar(&keepAliveStr, "keepalive", defaultKeepAlive.String(), "keepalive ping interval (e.g. 2s, 500ms); must be less than idle-timeout")
 	flag.BoolVar(&compatDnstt, "dnstt-compat", false, "use original dnstt wire format (8-byte ClientID, padding prefixes)")
 	flag.IntVar(&clientIDSize, "clientid-size", 2, "client ID size in bytes (ignored when -dnstt-compat is set)")
-	flag.StringVar(&recordTypeStr, "record-type", "txt", "DNS record type for downstream data (txt, null, cname, a, aaaa, mx, ns, srv, caa)")
+	flag.StringVar(&recordTypeStr, "record-type", "txt", "DNS record type for downstream data (txt, null, cname, a, aaaa, mx, ns, srv, caa, ptr, dname, kx, afsdb, rt, naptr, rp, minfo, soa, nsec, rrsig, tlsa, smimea, sshfp, cert, ds, dnskey, openpgpkey, dhcid, ipseckey, csync, zonemd, svcb, https, uri, hinfo, spf)")
 	flag.IntVar(&queueSize, "queue-size", turbotunnel.QueueSize, "packet queue size for DNS tunnel transport")
 	flag.IntVar(&kcpWindowSize, "kcp-window-size", 0, "KCP send/receive window size in packets (0 = queue-size/2)")
 	flag.StringVar(&queueOverflowStr, "queue-overflow", string(turbotunnel.DefaultQueueOverflowMode), "queue overflow behavior: drop or block")
@@ -1475,8 +1457,7 @@ Example:
 		}
 		log.Infof("wire config: clientid-size=%d compat=%v", wireConfig.ClientIDSize, wireConfig.Compat)
 
-		switch recordType {
-		case dns.RRTypeCNAME, dns.RRTypeNS, dns.RRTypeMX, dns.RRTypeSRV:
+		if dns.IsNameBasedRecordType(recordType) {
 			explicitFlags := make(map[string]bool)
 			flag.Visit(func(f *flag.Flag) {
 				explicitFlags[f.Name] = true

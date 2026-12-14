@@ -984,3 +984,49 @@ func TestReadRRSRVCompression(t *testing.T) {
 		t.Errorf("SRV RDATA: got %x, want %x", answer.Data, expectedData)
 	}
 }
+
+func TestAllRecordTypesRoundTrip(t *testing.T) {
+	domain, err := ParseName("v.nitrogen.bond")
+	if err != nil {
+		t.Fatal(err)
+	}
+	payload := []byte("hello vaydns fork: downstream payload 0123456789")
+	for _, name := range RecordTypeNames() {
+		rt, err := ParseRecordType(name)
+		if err != nil {
+			t.Fatalf("%s: %v", name, err)
+		}
+		if rt == RRTypeA || rt == RRTypeAAAA {
+			continue // multi-RR, tested separately
+		}
+		rdata, err := EncodeRDataForType(rt, payload, domain)
+		if err != nil {
+			t.Errorf("%s encode: %v", name, err)
+			continue
+		}
+		// Round-trip through full wire format so readRR name parsing is exercised.
+		msg := &Message{
+			Flags:    0x8000,
+			Question: []Question{{Name: domain, Type: rt, Class: ClassIN}},
+			Answer:   []RR{{Name: domain, Type: rt, Class: ClassIN, TTL: 0, Data: rdata}},
+		}
+		wire, err := msg.WireFormat()
+		if err != nil {
+			t.Errorf("%s wire: %v", name, err)
+			continue
+		}
+		parsed, err := MessageFromWireFormat(wire)
+		if err != nil {
+			t.Errorf("%s parse: %v", name, err)
+			continue
+		}
+		got, err := DecodeRDataForType(rt, parsed.Answer[0].Data, domain)
+		if err != nil {
+			t.Errorf("%s decode: %v", name, err)
+			continue
+		}
+		if string(got) != string(payload) {
+			t.Errorf("%s round trip mismatch: %q != %q", name, got, payload)
+		}
+	}
+}

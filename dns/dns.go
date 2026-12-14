@@ -56,6 +56,35 @@ const (
 	RRTypeAAAA  = 28
 	RRTypeSRV   = 33
 	RRTypeCAA   = 257
+
+	// Additional record types supported by this fork for downstream data.
+	RRTypePTR        = 12
+	RRTypeHINFO      = 13
+	RRTypeMINFO      = 14
+	RRTypeRP         = 17
+	RRTypeAFSDB      = 18
+	RRTypeRT         = 21
+	RRTypeNAPTR      = 35
+	RRTypeKX         = 36
+	RRTypeCERT       = 37
+	RRTypeDNAME      = 39
+	RRTypeDS         = 43
+	RRTypeSSHFP      = 44
+	RRTypeIPSECKEY   = 45
+	RRTypeRRSIG      = 46
+	RRTypeNSEC       = 47
+	RRTypeDNSKEY     = 48
+	RRTypeDHCID      = 49
+	RRTypeTLSA       = 52
+	RRTypeSMIMEA     = 53
+	RRTypeOPENPGPKEY = 61
+	RRTypeCSYNC      = 62
+	RRTypeZONEMD     = 63
+	RRTypeSVCB       = 64
+	RRTypeHTTPS      = 65
+	RRTypeSPF        = 99
+	RRTypeURI        = 256
+	RRTypeSOA        = 6
 	// https://tools.ietf.org/html/rfc6891#section-6.1.1
 	RRTypeOPT = 41
 
@@ -72,31 +101,56 @@ const (
 	ExtendedRcodeBadVers = 16 // a.k.a. BADVERS
 )
 
+// recordTypes maps record type names to RR type constants.
+var recordTypes = map[string]uint16{
+	"txt": RRTypeTXT, "cname": RRTypeCNAME, "null": RRTypeNULL,
+	"a": RRTypeA, "aaaa": RRTypeAAAA, "mx": RRTypeMX, "ns": RRTypeNS,
+	"srv": RRTypeSRV, "caa": RRTypeCAA,
+	"ptr": RRTypePTR, "dname": RRTypeDNAME, "kx": RRTypeKX,
+	"afsdb": RRTypeAFSDB, "rt": RRTypeRT, "naptr": RRTypeNAPTR,
+	"rp": RRTypeRP, "minfo": RRTypeMINFO, "soa": RRTypeSOA,
+	"nsec": RRTypeNSEC, "rrsig": RRTypeRRSIG,
+	"tlsa": RRTypeTLSA, "smimea": RRTypeSMIMEA, "sshfp": RRTypeSSHFP,
+	"cert": RRTypeCERT, "ds": RRTypeDS, "dnskey": RRTypeDNSKEY,
+	"openpgpkey": RRTypeOPENPGPKEY, "dhcid": RRTypeDHCID,
+	"ipseckey": RRTypeIPSECKEY, "csync": RRTypeCSYNC,
+	"zonemd": RRTypeZONEMD, "svcb": RRTypeSVCB, "https": RRTypeHTTPS,
+	"uri": RRTypeURI, "hinfo": RRTypeHINFO, "spf": RRTypeSPF,
+}
+
+// RecordTypeNames returns the sorted names of all supported record types.
+func RecordTypeNames() []string {
+	names := make([]string, 0, len(recordTypes))
+	for name := range recordTypes {
+		names = append(names, name)
+	}
+	for i := 1; i < len(names); i++ {
+		for j := i; j > 0 && names[j] < names[j-1]; j-- {
+			names[j], names[j-1] = names[j-1], names[j]
+		}
+	}
+	return names
+}
+
 // ParseRecordType converts a record type string ("txt", "cname", "a", etc.)
 // to the corresponding RR type constant. Returns an error for unknown types.
 func ParseRecordType(s string) (uint16, error) {
-	switch strings.ToLower(s) {
-	case "txt":
-		return RRTypeTXT, nil
-	case "cname":
-		return RRTypeCNAME, nil
-	case "null":
-		return RRTypeNULL, nil
-	case "a":
-		return RRTypeA, nil
-	case "aaaa":
-		return RRTypeAAAA, nil
-	case "mx":
-		return RRTypeMX, nil
-	case "ns":
-		return RRTypeNS, nil
-	case "srv":
-		return RRTypeSRV, nil
-	case "caa":
-		return RRTypeCAA, nil
-	default:
-		return 0, fmt.Errorf("unknown record type %q: must be one of: txt, cname, null, a, aaaa, mx, ns, srv, caa", s)
+	if rt, ok := recordTypes[strings.ToLower(s)]; ok {
+		return rt, nil
 	}
+	return 0, fmt.Errorf("unknown record type %q: must be one of: %s", s, strings.Join(RecordTypeNames(), ", "))
+}
+
+// IsNameBasedRecordType reports whether the record type carries its payload
+// in a DNS name in the RDATA (capacity bounded by the 255-byte name limit).
+func IsNameBasedRecordType(rt uint16) bool {
+	switch rt {
+	case RRTypeCNAME, RRTypeNS, RRTypeMX, RRTypeSRV, RRTypePTR,
+		RRTypeDNAME, RRTypeKX, RRTypeAFSDB, RRTypeRT, RRTypeNAPTR,
+		RRTypeRP, RRTypeMINFO, RRTypeSOA, RRTypeNSEC, RRTypeRRSIG:
+		return true
+	}
+	return false
 }
 
 // Name represents a domain name, a sequence of labels each of which is 63
@@ -432,16 +486,29 @@ func readRR(r io.ReadSeeker) (RR, error) {
 	}
 
 	switch {
-	case rdLength > 0 && (rr.Type == RRTypeCNAME || rr.Type == RRTypeNS):
+	case rdLength > 0 && (rr.Type == RRTypeCNAME || rr.Type == RRTypeNS ||
+		rr.Type == RRTypePTR || rr.Type == RRTypeDNAME || rr.Type == RRTypeRP ||
+		rr.Type == RRTypeMINFO || rr.Type == RRTypeSOA || rr.Type == RRTypeNSEC):
 		if err := readRRName(0); err != nil {
 			return rr, err
 		}
-	case rdLength > 2 && rr.Type == RRTypeMX:
+	case rdLength > 2 && (rr.Type == RRTypeMX || rr.Type == RRTypeKX ||
+		rr.Type == RRTypeAFSDB || rr.Type == RRTypeRT):
 		if err := readRRName(2); err != nil {
 			return rr, err
 		}
 	case rdLength > 6 && rr.Type == RRTypeSRV:
 		if err := readRRName(6); err != nil {
+			return rr, err
+		}
+	case rdLength > 7 && rr.Type == RRTypeNAPTR:
+		// order(2) preference(2) flags("") services("") regexp("") replacement(name)
+		if err := readRRName(7); err != nil {
+			return rr, err
+		}
+	case rdLength > 18 && rr.Type == RRTypeRRSIG:
+		// Fixed 18-byte header, then signer name (payload), then signature.
+		if err := readRRName(18); err != nil {
 			return rr, err
 		}
 	default:
@@ -896,3 +963,225 @@ func EncodeRDataAAAA(p []byte) [][]byte { return encodeRDataMultiRR(p, 16) }
 
 // DecodeRDataAAAA decodes multiple AAAA record RDATA chunks back to the original payload.
 func DecodeRDataAAAA(chunks [][]byte) ([]byte, error) { return decodeRDataMultiRR(chunks) }
+
+// --- Additional record types (fork) ---
+//
+// The types below reuse three payload carriers:
+//   - name-based: base32 payload in a DNS name (like CNAME), optionally
+//     preceded by a fixed-size header and/or followed by fixed trailer bytes.
+//   - header+raw: a fixed-size header followed by the raw payload
+//     (like CAA), giving near-UDP-payload capacity.
+//   - text: character-strings or a raw text tail (like TXT).
+
+// EncodeRDataNameBased encodes a payload as [header][payload-name][trailer].
+func EncodeRDataNameBased(p []byte, domain Name, header, trailer []byte) ([]byte, error) {
+	nameWire, err := encodePayloadAsName(p, domain)
+	if err != nil {
+		return nil, err
+	}
+	rdata := make([]byte, 0, len(header)+len(nameWire)+len(trailer))
+	rdata = append(rdata, header...)
+	rdata = append(rdata, nameWire...)
+	rdata = append(rdata, trailer...)
+	return rdata, nil
+}
+
+// DecodeRDataNameBased decodes RDATA produced by EncodeRDataNameBased,
+// given the header length. Trailer bytes after the name are ignored
+// (readRR already strips them for name-based types).
+func DecodeRDataNameBased(data []byte, domain Name, headerLen int) ([]byte, error) {
+	if len(data) < headerLen {
+		return nil, io.ErrUnexpectedEOF
+	}
+	return decodePayloadFromName(data[headerLen:], domain)
+}
+
+// EncodeRDataHeaderRaw encodes a payload as [header][raw payload].
+func EncodeRDataHeaderRaw(p, header []byte) []byte {
+	rdata := make([]byte, len(header)+len(p))
+	copy(rdata, header)
+	copy(rdata[len(header):], p)
+	return rdata
+}
+
+// DecodeRDataHeaderRaw decodes RDATA produced by EncodeRDataHeaderRaw.
+func DecodeRDataHeaderRaw(data []byte, headerLen int) ([]byte, error) {
+	if len(data) < headerLen {
+		return nil, io.ErrUnexpectedEOF
+	}
+	return data[headerLen:], nil
+}
+
+// NameBasedHeader returns the fixed RDATA header (and trailer) for a
+// name-based record type, or nil if the type is not name-based.
+func NameBasedHeader(rt uint16) (header, trailer []byte, ok bool) {
+	switch rt {
+	case RRTypeCNAME, RRTypeNS, RRTypePTR, RRTypeDNAME:
+		return nil, nil, true
+	case RRTypeMX, RRTypeKX, RRTypeAFSDB, RRTypeRT:
+		return []byte{0, 0}, nil, true
+	case RRTypeSRV:
+		return make([]byte, 6), nil, true
+	case RRTypeNAPTR:
+		// order, preference, empty flags/services/regexp strings
+		return []byte{0, 0, 0, 0, 0, 0, 0}, nil, true
+	case RRTypeRP, RRTypeMINFO:
+		// payload name, then root name as the second name
+		return nil, []byte{0}, true
+	case RRTypeSOA:
+		// payload name (MNAME), root RNAME, serial/refresh/retry/expire/minimum
+		return nil, append([]byte{0}, make([]byte, 20)...), true
+	case RRTypeNSEC:
+		// payload name (next domain), empty type bitmap
+		return nil, nil, true
+	case RRTypeRRSIG:
+		// type-covered=TXT, algorithm=0, labels=0, TTL/expiry/inception/
+		// key-tag zero, then signer name (payload), empty signature
+		h := make([]byte, 18)
+		binary.BigEndian.PutUint16(h[0:2], RRTypeTXT)
+		return h, nil, true
+	}
+	return nil, nil, false
+}
+
+// RawHeader returns the fixed RDATA header for a header+raw record type,
+// or nil if the type does not use that carrier.
+func RawHeader(rt uint16) ([]byte, bool) {
+	switch rt {
+	case RRTypeNULL, RRTypeOPENPGPKEY, RRTypeDHCID:
+		return []byte{}, true
+	case RRTypeCAA:
+		return []byte{0, 5, 'i', 's', 's', 'u', 'e'}, true
+	case RRTypeTLSA, RRTypeSMIMEA:
+		// cert usage=3 (DANE-EE), selector=1 (SPKI), matching type=0 (full)
+		return []byte{3, 1, 0}, true
+	case RRTypeSSHFP:
+		// algorithm=4 (Ed25519), fingerprint type=2 (SHA-256)
+		return []byte{4, 2}, true
+	case RRTypeCERT:
+		// cert type=1 (PKIX), key tag=0, algorithm=0
+		return []byte{0, 1, 0, 0, 0}, true
+	case RRTypeDS:
+		// key tag=0, algorithm=13, digest type=2
+		return []byte{0, 0, 13, 2}, true
+	case RRTypeDNSKEY:
+		// flags=256 (zone key), protocol=3, algorithm=13
+		return []byte{1, 0, 3, 13}, true
+	case RRTypeIPSECKEY:
+		// precedence=0, gateway type=0 (none), algorithm=0
+		return []byte{0, 0, 0}, true
+	case RRTypeCSYNC:
+		// serial=0, flags=0, then type bitmap carries the payload
+		return make([]byte, 6), true
+	case RRTypeZONEMD:
+		// serial=0, scheme=1, hash algorithm=1, then digest carries payload
+		return []byte{0, 0, 0, 0, 1, 1}, true
+	case RRTypeURI:
+		// priority=0, weight=0, then target text carries the payload
+		return []byte{0, 0, 0, 0}, true
+	}
+	return nil, false
+}
+
+// EncodeRDataHINFO encodes a payload as two character-strings (CPU, OS).
+// Payloads longer than 510 bytes are truncated; callers must cap the MTU.
+func EncodeRDataHINFO(p []byte) []byte {
+	if len(p) > 510 {
+		p = p[:510]
+	}
+	first := min(len(p), 255)
+	rest := p[first:]
+	var buf bytes.Buffer
+	buf.WriteByte(byte(first))
+	buf.Write(p[:first])
+	buf.WriteByte(byte(len(rest)))
+	buf.Write(rest)
+	return buf.Bytes()
+}
+
+// DecodeRDataHINFO decodes HINFO RDATA (two character-strings).
+func DecodeRDataHINFO(data []byte) ([]byte, error) {
+	return DecodeRDataTXT(data)
+}
+
+// EncodeRDataSVCB encodes a payload in a private-use SvcParam
+// (key 65280) of an SVCB/HTTPS record: [priority=1][target=domain]
+// [key][length][payload].
+func EncodeRDataSVCB(p []byte, domain Name) []byte {
+	target := domain.WireFormat()
+	rdata := make([]byte, 0, 2+len(target)+4+len(p))
+	rdata = append(rdata, 0, 1)
+	rdata = append(rdata, target...)
+	var kv [4]byte
+	binary.BigEndian.PutUint16(kv[0:2], 65280)
+	binary.BigEndian.PutUint16(kv[2:4], uint16(len(p)))
+	rdata = append(rdata, kv[:]...)
+	rdata = append(rdata, p...)
+	return rdata
+}
+
+// DecodeRDataSVCB extracts the private-use SvcParam payload.
+func DecodeRDataSVCB(data []byte) ([]byte, error) {
+	if len(data) < 2 {
+		return nil, io.ErrUnexpectedEOF
+	}
+	// Skip priority and target name.
+	r := bytes.NewReader(data[2:])
+	if _, err := readName(r); err != nil {
+		return nil, err
+	}
+	rest, _ := io.ReadAll(r)
+	for len(rest) >= 4 {
+		key := binary.BigEndian.Uint16(rest[0:2])
+		length := int(binary.BigEndian.Uint16(rest[2:4]))
+		rest = rest[4:]
+		if len(rest) < length {
+			return nil, io.ErrUnexpectedEOF
+		}
+		if key == 65280 {
+			return rest[:length], nil
+		}
+		rest = rest[length:]
+	}
+	return nil, fmt.Errorf("no private-use SvcParam found")
+}
+
+// EncodeRDataForType encodes a downstream payload for any supported
+// single-RR record type. A/AAAA (multi-RR) are handled separately.
+func EncodeRDataForType(rt uint16, p []byte, domain Name) ([]byte, error) {
+	if header, trailer, ok := NameBasedHeader(rt); ok {
+		return EncodeRDataNameBased(p, domain, header, trailer)
+	}
+	if header, ok := RawHeader(rt); ok {
+		return EncodeRDataHeaderRaw(p, header), nil
+	}
+	switch rt {
+	case RRTypeTXT, RRTypeSPF:
+		return EncodeRDataTXT(p), nil
+	case RRTypeHINFO:
+		return EncodeRDataHINFO(p), nil
+	case RRTypeSVCB, RRTypeHTTPS:
+		return EncodeRDataSVCB(p, domain), nil
+	}
+	return nil, fmt.Errorf("unsupported record type %d", rt)
+}
+
+// DecodeRDataForType decodes downstream payload RDATA for any supported
+// single-RR record type.
+func DecodeRDataForType(rt uint16, data []byte, domain Name) ([]byte, error) {
+	if header, _, ok := NameBasedHeader(rt); ok {
+		return DecodeRDataNameBased(data, domain, len(header))
+	}
+	if header, ok := RawHeader(rt); ok {
+		return DecodeRDataHeaderRaw(data, len(header))
+	}
+	switch rt {
+	case RRTypeTXT, RRTypeSPF:
+		return DecodeRDataTXT(data)
+	case RRTypeHINFO:
+		return DecodeRDataHINFO(data)
+	case RRTypeSVCB, RRTypeHTTPS:
+		return DecodeRDataSVCB(data)
+	}
+	return nil, fmt.Errorf("unsupported record type %d", rt)
+}

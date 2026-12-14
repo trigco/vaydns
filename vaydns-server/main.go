@@ -118,6 +118,12 @@ var (
 	// recordType is the DNS record type used for downstream data encoding.
 	// Set from the -record-type command-line flag.
 	recordType uint16 = dns.RRTypeTXT
+
+	// clientPayloadSize remembers each client's advertised EDNS UDP size
+	// (adaptive MTU: 512/1000/1232/1400) so sessions and responses can be
+	// capped per client.
+	clientPayloadMu   sync.Mutex
+	clientPayloadSize = make(map[turbotunnel.ClientID]int)
 )
 
 // base32Encoding is a base32 encoding without padding.
@@ -347,7 +353,15 @@ func acceptSessions(ln *kcp.Listener, privkey []byte, mtu int, upstream string, 
 			1, // nc=1 => congestion window off
 		)
 		conn.SetWindowSize(kcpWindowSize, kcpWindowSize)
-		if rc := conn.SetMtu(mtu); !rc {
+		sessionMTU := mtu
+		if cid, ok := conn.RemoteAddr().(turbotunnel.ClientID); ok {
+			clientPayloadMu.Lock()
+			if capSize, ok := clientPayloadSize[cid]; ok && capSize-250 >= 80 && capSize-250 < sessionMTU {
+				sessionMTU = capSize - 250
+			}
+			clientPayloadMu.Unlock()
+		}
+		if rc := conn.SetMtu(sessionMTU); !rc {
 			panic(rc)
 		}
 		go func() {
@@ -420,12 +434,13 @@ func nextPacketDnstt(r *bytes.Reader) ([]byte, error) {
 // the returned dns.Message is nil, it means that there should be no response to
 // this query. If the returned dns.Message has an Rcode() of dns.RcodeNoError,
 // the message is a candidate for for carrying downstream data in a TXT record.
-func responseFor(query *dns.Message, domain dns.Name) (*dns.Message, []byte) {
+func responseFor(query *dns.Message, domain dns.Name) (*dns.Message, []byte, int) {
 	responsePayloadSize := uint16(maxUDPPayload)
 	if int(responsePayloadSize) != maxUDPPayload {
 		responsePayloadSize = 0xffff
 	}
 
+	payloadSize := 0
 	resp := &dns.Message{
 		ID:       query.ID,
 		Flags:    0x8000, // QR = 1, RCODE = no error
@@ -434,7 +449,7 @@ func responseFor(query *dns.Message, domain dns.Name) (*dns.Message, []byte) {
 
 	if query.Flags&0x8000 != 0 {
 		// QR != 0, this is not a query. Don't even send a response.
-		return nil, nil
+		return nil, nil, payloadSize
 	}
 
 	// Check for EDNS(0) support. Include our own OPT RR only if we receive
@@ -444,7 +459,6 @@ func responseFor(query *dns.Message, domain dns.Name) (*dns.Message, []byte) {
 	// indication that the requester does not implement any part of this
 	// specification and that the responder MUST NOT include an OPT record
 	// in its response."
-	payloadSize := 0
 	for _, rr := range query.Additional {
 		if rr.Type != dns.RRTypeOPT {
 			continue
@@ -455,7 +469,7 @@ func responseFor(query *dns.Message, domain dns.Name) (*dns.Message, []byte) {
 			// received, a FORMERR (RCODE=1) MUST be returned."
 			resp.Flags |= dns.RcodeFormatError
 			log.Debugf("FORMERR: more than one OPT RR")
-			return resp, nil
+			return resp, nil, payloadSize
 		}
 		resp.Additional = append(resp.Additional, dns.RR{
 			Name:  dns.Name{},
@@ -475,7 +489,7 @@ func responseFor(query *dns.Message, domain dns.Name) (*dns.Message, []byte) {
 			resp.Flags |= dns.ExtendedRcodeBadVers & 0xf
 			additional.TTL = (dns.ExtendedRcodeBadVers >> 4) << 24
 			log.Debugf("BADVERS: EDNS version %d != 0", version)
-			return resp, nil
+			return resp, nil, payloadSize
 		}
 
 		payloadSize = int(rr.Class)
@@ -492,7 +506,7 @@ func responseFor(query *dns.Message, domain dns.Name) (*dns.Message, []byte) {
 	if len(query.Question) != 1 {
 		resp.Flags |= dns.RcodeFormatError
 		log.Debugf("FORMERR: too few or too many questions (%d)", len(query.Question))
-		return resp, nil
+		return resp, nil, payloadSize
 	}
 	question := query.Question[0]
 	// Check the name to see if it ends in our chosen domain, and extract
@@ -504,7 +518,7 @@ func responseFor(query *dns.Message, domain dns.Name) (*dns.Message, []byte) {
 		// Not a name we are authoritative for.
 		resp.Flags |= dns.RcodeNameError
 		log.Debugf("NXDOMAIN: not authoritative for %s", question.Name)
-		return resp, nil
+		return resp, nil, payloadSize
 	}
 	resp.Flags |= 0x0400 // AA = 1
 
@@ -512,7 +526,7 @@ func responseFor(query *dns.Message, domain dns.Name) (*dns.Message, []byte) {
 		// We don't support OPCODE != QUERY.
 		resp.Flags |= dns.RcodeNotImplemented
 		log.Debugf("NOTIMPL: unrecognized OPCODE %d", query.Opcode())
-		return resp, nil
+		return resp, nil, payloadSize
 	}
 
 	if question.Type != recordType {
@@ -522,7 +536,7 @@ func responseFor(query *dns.Message, domain dns.Name) (*dns.Message, []byte) {
 		// send NS or A queries when the client only asked for a TXT. I
 		// suspect this is related to QNAME minimization, but I'm not
 		// sure. https://tools.ietf.org/html/rfc7816
-		return resp, nil
+		return resp, nil, payloadSize
 	}
 
 	encoded := bytes.ToUpper(bytes.Join(prefix, nil))
@@ -532,7 +546,7 @@ func responseFor(query *dns.Message, domain dns.Name) (*dns.Message, []byte) {
 		// Base32 error, make like the name doesn't exist.
 		resp.Flags |= dns.RcodeNameError
 		log.Debugf("NXDOMAIN: base32 decoding: %v", err)
-		return resp, nil
+		return resp, nil, payloadSize
 	}
 	payload = payload[:n]
 
@@ -542,13 +556,10 @@ func responseFor(query *dns.Message, domain dns.Name) (*dns.Message, []byte) {
 	// problem with processing the OPT record itself, such as an option
 	// value that is badly formatted or that includes out-of-range values, a
 	// FORMERR MUST be returned."
-	if payloadSize < maxUDPPayload {
-		resp.Flags |= dns.RcodeFormatError
-		log.Debugf("FORMERR: requester payload size %d is too small (minimum %d)", payloadSize, maxUDPPayload)
-		return resp, nil
-	}
+	// Adaptive MTU: clients may advertise 512/1000/1232/1400; responses
+	// are capped to the advertised size in sendLoop.
 
-	return resp, payload
+	return resp, payload, payloadSize
 }
 
 // record represents a DNS message appropriate for a response to a previously
@@ -557,9 +568,10 @@ func responseFor(query *dns.Message, domain dns.Name) (*dns.Message, []byte) {
 // receives instances of record and may fill in the message's Answer section
 // before sending it.
 type record struct {
-	Resp     *dns.Message
-	Addr     net.Addr
-	ClientID turbotunnel.ClientID
+	Resp        *dns.Message
+	Addr        net.Addr
+	ClientID    turbotunnel.ClientID
+	PayloadSize int
 }
 
 // --- Fallback NAT logic for non-DNS packets ---
@@ -719,7 +731,7 @@ func recvLoop(domain dns.Name, dnsConn net.PacketConn, ttConn *turbotunnel.Queue
 			continue
 		}
 
-		resp, payload := responseFor(&query, domain)
+		resp, payload, payloadSize := responseFor(&query, domain)
 		// Extract the ClientID from the payload.
 		var clientID turbotunnel.ClientID
 		if len(payload) < wireConfig.ClientIDSize {
@@ -753,8 +765,13 @@ func recvLoop(domain dns.Name, dnsConn net.PacketConn, ttConn *turbotunnel.Queue
 			if resp.Rcode() == dns.RcodeNoError {
 				stats.incSuccess()
 			}
+			if clientID != "" {
+				clientPayloadMu.Lock()
+				clientPayloadSize[clientID] = payloadSize
+				clientPayloadMu.Unlock()
+			}
 			select {
-			case ch <- &record{resp, addr, clientID}:
+			case ch <- &record{resp, addr, clientID, payloadSize}:
 			default:
 			}
 		}
@@ -829,6 +846,12 @@ func sendLoop(dnsConn net.PacketConn, ttConn *turbotunnel.QueuePacketConn, ch <-
 
 			var payload bytes.Buffer
 			limit := maxEncodedPayload
+			if rec.PayloadSize > 0 && rec.PayloadSize < maxUDPPayload {
+				limit -= maxUDPPayload - rec.PayloadSize
+				if limit < 80 {
+					limit = 80
+				}
+			}
 			// We loop and bundle as many packets from OutgoingQueue
 			// into the response as will fit. Any packet that would
 			// overflow the capacity of the DNS response, we stash
@@ -903,9 +926,13 @@ func sendLoop(dnsConn net.PacketConn, ttConn *turbotunnel.QueuePacketConn, ch <-
 		}
 		// Truncate if necessary.
 		// https://tools.ietf.org/html/rfc1035#section-4.1.1
-		if len(buf) > maxUDPPayload {
-			log.Warnf("truncating response of %d bytes to max of %d", len(buf), maxUDPPayload)
-			buf = buf[:maxUDPPayload]
+		capSize := maxUDPPayload
+		if rec.PayloadSize > 0 && rec.PayloadSize < capSize {
+			capSize = rec.PayloadSize
+		}
+		if len(buf) > capSize {
+			log.Warnf("truncating response of %d bytes to max of %d", len(buf), capSize)
+			buf = buf[:capSize]
 			buf[2] |= 0x02 // TC = 1
 		}
 
@@ -981,7 +1008,7 @@ func computeMaxEncodedPayload(limit int, encode func([]byte) []byte) int {
 			},
 		},
 	}
-	resp, _ := responseFor(query, dns.Name([][]byte{}))
+	resp, _, _ := responseFor(query, dns.Name([][]byte{}))
 	// As in sendLoop.
 	resp.Answer = []dns.RR{
 		{
@@ -1068,7 +1095,7 @@ func computeMaxEncodedPayloadMultiRR(limit int, chunkSize int) int {
 			},
 		},
 	}
-	resp, _ := responseFor(query, dns.Name([][]byte{}))
+	resp, _, _ := responseFor(query, dns.Name([][]byte{}))
 
 	// Binary search: find max payload that fits when split into chunkSize RRs.
 	low := 0

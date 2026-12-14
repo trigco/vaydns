@@ -110,6 +110,7 @@ type config struct {
 	transport      string          // "udp", "doh" or "dot"
 	resolvers      []resolverEntry // normalized for the transport, primary first
 	recordTypes    []string
+	mtu            int // 0 = adaptive per session
 	socksAddr      string
 	connectTimeout time.Duration
 }
@@ -125,6 +126,7 @@ type rawConfig struct {
 	RecordTypes           []string `json:"recordTypes"`
 	SocksAddr             string   `json:"socksAddr"`
 	ConnectTimeoutSeconds float64  `json:"connectTimeoutSeconds"`
+	MTU                   int      `json:"mtu"`
 }
 
 // parseConfig validates and normalizes the JSON config. It performs no
@@ -231,6 +233,11 @@ func parseConfig(configJSON string) (config, error) {
 				raw.ConnectTimeoutSeconds, maxConnectTimeout.Seconds())
 		}
 	}
+
+	if raw.MTU < 0 || (raw.MTU > 0 && raw.MTU < 512) || raw.MTU > 4096 {
+		return config{}, errors.New("mtu must be 0 (adaptive) or between 512 and 4096")
+	}
+	cfg.mtu = raw.MTU
 
 	return cfg, nil
 }
@@ -455,10 +462,11 @@ func report(cb Callback, state, message, recordType string) {
 	}
 }
 
-// run probes every record-type x resolver combination in parallel (capped)
-// and keeps the first session that establishes; if that session later dies
-// for good, the remaining combinations are tried in order. With a single
-// combination it behaves like a plain sequential attempt.
+// run starts up to maxSessions combinations as simultaneous tunnel
+// sessions behind the SOCKS balancer (see balancer.go). The first live
+// session reports Connected; the message updates as more sessions join.
+// Workers keep retrying their combination, so a dropped session rejoins
+// instead of disconnecting the whole tunnel.
 func run(ctx context.Context, cfg config, cb Callback, done chan struct{}, gen int) {
 	finalState := StateError
 	defer func() {
@@ -479,98 +487,70 @@ func run(ctx context.Context, cfg config, cb Callback, done chan struct{}, gen i
 			combos = append(combos, combo{recordType: rt, resolver: r})
 		}
 	}
+	if len(combos) > maxSessions {
+		combos = combos[:maxSessions]
+	}
 
-	ordered := combos
-	if len(combos) > 1 {
-		report(cb, StateConnecting,
-			fmt.Sprintf("Trying %d record types x %d resolvers in parallel…",
-				len(cfg.recordTypes), len(cfg.resolvers)), combos[0].recordType)
-		winner, ok := probeParallel(ctx, cfg, combos)
-		if ctx.Err() != nil {
-			finalState = StateDisconnected
-			report(cb, StateDisconnected, "Stopped", "")
-			return
-		}
-		if !ok {
-			report(cb, StateError,
-				fmt.Sprintf("All %d combinations failed (no session within %s)",
-					len(combos), cfg.connectTimeout), "")
-			return
-		}
-		// Winner first, then the rest as failover.
-		ordered = []combo{winner}
-		for _, c := range combos {
-			if c != winner {
-				ordered = append(ordered, c)
+	var reportedMu sync.Mutex
+	everConnected := false
+	pool := newSessionPool(func(list []combo) {
+		reportedMu.Lock()
+		defer reportedMu.Unlock()
+		if len(list) == 0 {
+			if everConnected && ctx.Err() == nil {
+				report(cb, StateConnecting, "All sessions dropped, reconnecting…", "")
 			}
-		}
-	}
-
-	var lastErr error
-	for i, c := range ordered {
-		if ctx.Err() != nil {
-			finalState = StateDisconnected
-			report(cb, StateDisconnected, "Stopped", "")
 			return
 		}
-		if len(ordered) > 1 && i > 0 {
-			report(cb, StateConnecting,
-				fmt.Sprintf("Failing over to %s (%d/%d)…", c, i+1, len(ordered)), c.recordType)
-		} else if len(ordered) == 1 {
-			report(cb, StateConnecting,
-				fmt.Sprintf("Connecting via %s…", c), c.recordType)
+		everConnected = true
+		names := make([]string, len(list))
+		for i, c := range list {
+			names[i] = c.String()
 		}
-		_, err := attempt(ctx, cfg, c, cfg.socksAddr, cb, true)
-		if ctx.Err() != nil {
-			finalState = StateDisconnected
-			report(cb, StateDisconnected, "Stopped", "")
-			return
-		}
-		if err == nil {
-			err = errors.New("tunnel exited unexpectedly")
-		}
-		lastErr = err
-	}
+		report(cb, StateConnected,
+			fmt.Sprintf("Connected · %s · %d session(s): %s",
+				strings.ToUpper(cfg.transport), len(list), strings.Join(names, ", ")),
+			list[0].recordType)
+	})
 
-	report(cb, StateError,
-		fmt.Sprintf("All combinations failed: %v", lastErr), "")
-}
-
-// probeParallel races all combinations on ephemeral SOCKS ports; the first
-// established session wins and the rest are cancelled.
-func probeParallel(ctx context.Context, cfg config, combos []combo) (combo, bool) {
-	probeCtx, cancel := context.WithCancel(ctx)
-	defer cancel()
-	type result struct {
-		c  combo
-		ok bool
+	bal, err := startBalancer(cfg.socksAddr, pool)
+	if err != nil {
+		report(cb, StateError, fmt.Sprintf("local SOCKS listener: %v", err), "")
+		return
 	}
-	results := make(chan result, len(combos))
-	sem := make(chan struct{}, 8)
+	defer bal.close()
+
+	report(cb, StateConnecting,
+		fmt.Sprintf("Connecting %d session(s) in parallel (%d record types x %d resolvers)…",
+			len(combos), len(cfg.recordTypes), len(cfg.resolvers)), combos[0].recordType)
+
+	runCtx, cancelRun := context.WithCancel(ctx)
+	defer cancelRun()
+	var wg sync.WaitGroup
 	for _, c := range combos {
+		wg.Add(1)
 		go func(c combo) {
-			select {
-			case sem <- struct{}{}:
-			case <-probeCtx.Done():
-				results <- result{c, false}
-				return
-			}
-			defer func() { <-sem }()
-			connected, _ := attempt(probeCtx, cfg, c, "127.0.0.1:0", nil, false)
-			results <- result{c, connected}
+			defer wg.Done()
+			sessionWorker(runCtx, cfg, c, pool)
 		}(c)
 	}
-	for range combos {
-		select {
-		case r := <-results:
-			if r.ok {
-				return r.c, true
-			}
-		case <-ctx.Done():
-			return combo{}, false
-		}
+
+	// Fail fast if no session establishes at all within a generous window;
+	// after the first session, workers retry forever until Stop.
+	deadline := time.Now().Add(cfg.connectTimeout*4 + 2*time.Second)
+	for pool.size() == 0 && ctx.Err() == nil && time.Now().Before(deadline) {
+		time.Sleep(200 * time.Millisecond)
 	}
-	return combo{}, false
+	if pool.size() == 0 && ctx.Err() == nil {
+		report(cb, StateError,
+			fmt.Sprintf("No session established (%d combinations tried)", len(combos)), "")
+		return
+	}
+
+	<-ctx.Done()
+	finalState = StateDisconnected
+	report(cb, StateDisconnected, "Stopped", "")
+	wg.Wait()
 }
 
 // attempt runs one combination until the parent context is cancelled, the
@@ -578,7 +558,7 @@ func probeParallel(ctx context.Context, cfg config, combos []combo) (combo, bool
 // fails. In probe mode (reportConnected=false) it returns as soon as the
 // session is established. Otherwise, once connected it blocks inside
 // ListenAndServeContext, which reconnects internally, until Stop cancels ctx.
-func attempt(ctx context.Context, cfg config, c combo, socksAddr string, cb Callback, reportConnected bool) (bool, error) {
+func attempt(ctx context.Context, cfg config, c combo, socksAddr string, mtu int, cb Callback, reportConnected bool, onConnected func()) (bool, error) {
 	resolver, err := client.NewResolver(client.ResolverType(cfg.transport), c.resolver.addr)
 	if err != nil {
 		return false, err
@@ -594,6 +574,14 @@ func attempt(ctx context.Context, cfg config, c combo, socksAddr string, cb Call
 		return false, err
 	}
 	tunnel.HandshakeTimeout = cfg.connectTimeout
+	if mtu > 0 {
+		// Cap downstream DNS response size (EDNS) and KCP packet size so
+		// restrictive resolvers (512/1000/1400 limits) still pass traffic.
+		tunnel.EDNSSize = mtu
+		if cap := mtu - 200; cap >= 80 {
+			tunnel.MaxMTU = cap
+		}
+	}
 	// Keep the session warm so middleboxes/OEM power saving do not kill an
 	// idle tunnel after a minute: frequent smux keepalives, generous idle.
 	tunnel.KeepAlive = time.Second
@@ -606,15 +594,14 @@ func attempt(ctx context.Context, cfg config, c combo, socksAddr string, cb Call
 	var connectedOnce sync.Once
 	tunnel.OnSessionEstablished = func() {
 		connectedOnce.Do(func() { close(connected) })
+		if onConnected != nil {
+			onConnected()
+		}
 		if reportConnected {
 			report(cb, StateConnected,
 				fmt.Sprintf("Connected via %s · %s · resolver %s",
 					strings.ToUpper(c.recordType), strings.ToUpper(cfg.transport), c.resolver.label),
 				c.recordType)
-		} else {
-			// Probe succeeded; tear this attempt down, the winner is
-			// restarted on the real SOCKS address by run().
-			cancelAttempt()
 		}
 	}
 
@@ -638,9 +625,6 @@ func attempt(ctx context.Context, cfg config, c combo, socksAddr string, cb Call
 		return wasConnected, ctx.Err()
 	}
 	if wasConnected {
-		if !reportConnected {
-			return true, nil
-		}
 		if err == nil {
 			err = errors.New("tunnel exited unexpectedly")
 		}

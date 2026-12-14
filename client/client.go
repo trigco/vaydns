@@ -203,6 +203,8 @@ type Tunnel struct {
 	ReconnectMaxDelay    time.Duration                 // default: 30s
 	SessionCheckInterval time.Duration                 // default: 500ms
 	HandshakeTimeout     time.Duration                 // default: 15s
+	EDNSSize             int                           // advertised EDNS UDP size (0 = 4096); caps downstream response size
+	MaxMTU               int                           // cap on KCP MTU (0 = auto)
 	PacketQueueSize      int                           // default: QueueSize (512)
 	KCPWindowSize        int                           // default: PacketQueueSize/2
 	QueueOverflowMode    turbotunnel.QueueOverflowMode // default: drop
@@ -397,6 +399,7 @@ func (t *Tunnel) InitiateDNSPacketConn(domain dns.Name) error {
 	maxQnameLen := t.TunnelServer.effectiveMaxQnameLen()
 	rrType := t.TunnelServer.effectiveRRType()
 	t.dnsPacketConn = NewDNSPacketConn(t.resolverConn, t.remoteAddr, domain, rateLimiter, maxQnameLen, t.TunnelServer.MaxNumLabels, t.wireConfig, t.forgedStats, rrType, t.effectivePacketQueueSize(), t.effectiveQueueOverflowMode())
+	t.dnsPacketConn.ednsSize = t.EDNSSize
 	return nil
 }
 
@@ -677,6 +680,9 @@ func (t *Tunnel) ListenAndServeContext(ctx context.Context, listenAddr string) e
 	if mtu < 25 {
 		return fmt.Errorf("MTU %d is too small (minimum 25); try increasing -max-qname-len (currently %d), increasing -max-num-labels (currently %d), using a shorter domain, or decreasing -clientid-size (currently %d)",
 			mtu, maxQnameLen, t.TunnelServer.MaxNumLabels, t.wireConfig.ClientIDSize)
+	}
+	if t.MaxMTU > 0 && mtu > t.MaxMTU {
+		mtu = t.MaxMTU
 	}
 	log.Infof("effective MTU %d", mtu)
 

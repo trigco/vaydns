@@ -180,12 +180,23 @@ type DNSPacketConn struct {
 	maxNumLabels int
 	// Forged response tracking (shared with UDPPacketConn in per-query mode)
 	forgedStats *ForgedStats
+	// ednsSize is the EDNS(0) UDP payload size advertised in queries
+	// (0 = 4096). Lower values cap downstream response size for
+	// restrictive resolvers (512/1000/1232/1400).
+	ednsSize int
 	// Transport error reporting for session health monitoring
 	transportErr chan error
 	// QueuePacketConn is the direct receiver of ReadFrom and WriteTo calls.
 	// recvLoop and sendLoop take the messages out of the receive and send
 	// queues and actually put them on the network.
 	*turbotunnel.QueuePacketConn
+}
+
+func (c *DNSPacketConn) effectiveEDNSSize() int {
+	if c.ednsSize >= 512 {
+		return c.ednsSize
+	}
+	return 4096
 }
 
 // NewDNSPacketConn creates a new DNSPacketConn. transport, through its WriteTo
@@ -523,8 +534,8 @@ func (c *DNSPacketConn) send(transport net.PacketConn, p []byte, addr net.Addr) 
 			{
 				Name:  dns.Name{},
 				Type:  dns.RRTypeOPT,
-				Class: 4096, // requester's UDP payload size
-				TTL:   0,    // extended RCODE and flags
+				Class: uint16(c.effectiveEDNSSize()), // requester's UDP payload size
+				TTL:   0,                             // extended RCODE and flags
 				Data:  []byte{},
 			},
 		},

@@ -40,6 +40,7 @@ func main() {
 	var pubkeyFilename string
 	var pubkeyString string
 	var udpAddr string
+	var tcpAddr string
 	var utlsDistribution string
 	var maxQnameLen int
 	var maxNumLabels int
@@ -115,6 +116,7 @@ Known TLS fingerprints for -utls are:
 	flag.StringVar(&pubkeyString, "pubkey", "", fmt.Sprintf("server public key (%d hex digits)", noise.KeyLen*2))
 	flag.StringVar(&pubkeyFilename, "pubkey-file", "", "read server public key from file")
 	flag.StringVar(&udpAddr, "udp", "", "address of UDP DNS resolver")
+	flag.StringVar(&tcpAddr, "tcp", "", "address of TCP DNS resolver")
 	flag.StringVar(&utlsDistribution, "utls",
 		"4*random,3*Firefox_120,1*Firefox_105,3*Chrome_120,1*Chrome_102,1*iOS_14,1*iOS_13",
 		"choose TLS fingerprint from weighted distribution")
@@ -230,12 +232,17 @@ Known TLS fingerprints for -utls are:
 		resolverAddr = udpAddr
 		transportCount++
 	}
+	if tcpAddr != "" {
+		resolverType = client.ResolverTypeTCP
+		resolverAddr = tcpAddr
+		transportCount++
+	}
 	if transportCount == 0 {
-		fmt.Fprintf(os.Stderr, "one of -doh, -dot, or -udp is required\n")
+		fmt.Fprintf(os.Stderr, "one of -doh, -dot, -udp, or -tcp is required\n")
 		os.Exit(1)
 	}
 	if transportCount > 1 {
-		fmt.Fprintf(os.Stderr, "only one of -doh, -dot, and -udp may be given\n")
+		fmt.Fprintf(os.Stderr, "only one of -doh, -dot, -udp, and -tcp may be given\n")
 		os.Exit(1)
 	}
 

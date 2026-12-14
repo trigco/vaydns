@@ -4,8 +4,8 @@ import (
 	"bufio"
 	"context"
 	"encoding/binary"
-	"io"
 	log "github.com/sirupsen/logrus"
+	"io"
 	"net"
 	"sync"
 	"time"
@@ -31,7 +31,7 @@ type TLSPacketConn struct {
 	// queues and actually put them on the network.
 	*turbotunnel.QueuePacketConn
 	connMu sync.Mutex
-	conn   net.Conn
+	conns  map[net.Conn]struct{}
 }
 
 // NewTLSPacketConn creates a new TLSPacketConn configured to use the TLS
@@ -39,6 +39,21 @@ type TLSPacketConn struct {
 // the resolver, reconnecting as necessary. It closes the connection if any
 // reconnection attempt fails.
 func NewTLSPacketConn(addr string, dialTLSContext func(ctx context.Context, network, addr string) (net.Conn, error), queueSize int, overflowMode turbotunnel.QueueOverflowMode) (*TLSPacketConn, error) {
+	return newStreamPacketConn(addr, dialTLSContext, 1, queueSize, overflowMode)
+}
+
+// NewTCPPacketConn is plain DNS over TCP (RFC 7766). Public resolvers reset
+// idle/long-lived TCP connections aggressively, so several parallel
+// connections share the queues: a reset on one does not stall the tunnel.
+func NewTCPPacketConn(addr string, queueSize int, overflowMode turbotunnel.QueueOverflowMode) (*TLSPacketConn, error) {
+	dial := func(ctx context.Context, network, addr string) (net.Conn, error) {
+		var d net.Dialer
+		return d.DialContext(ctx, network, addr)
+	}
+	return newStreamPacketConn(addr, dial, 4, queueSize, overflowMode)
+}
+
+func newStreamPacketConn(addr string, dialTLSContext func(ctx context.Context, network, addr string) (net.Conn, error), numConns, queueSize int, overflowMode turbotunnel.QueueOverflowMode) (*TLSPacketConn, error) {
 	dial := func() (net.Conn, error) {
 		ctx, cancel := context.WithTimeout(context.Background(), dialTimeout)
 		defer cancel()
@@ -54,11 +69,34 @@ func NewTLSPacketConn(addr string, dialTLSContext func(ctx context.Context, netw
 	}
 	c := &TLSPacketConn{
 		QueuePacketConn: turbotunnel.NewQueuePacketConn(turbotunnel.DummyAddr{}, 0, queueSize, overflowMode),
+		conns:           make(map[net.Conn]struct{}),
 	}
-	c.setConn(conn)
-	go func() {
-		defer c.Close()
+	for i := 0; i < numConns; i++ {
+		first := conn
+		if i > 0 {
+			first = nil // extra connections dial inside their goroutine
+		}
+		go c.connLoop(first, dial)
+	}
+	return c, nil
+}
+
+func (c *TLSPacketConn) connLoop(conn net.Conn, dial func() (net.Conn, error)) {
+	{
 		for {
+			if conn == nil {
+				var err error
+				conn, err = dial()
+				if err != nil {
+					select {
+					case <-c.Closed():
+						return
+					case <-time.After(time.Second):
+						continue
+					}
+				}
+			}
+			c.setConn(conn)
 			var wg sync.WaitGroup
 			wg.Add(2)
 			go func() {
@@ -85,45 +123,30 @@ func NewTLSPacketConn(addr string, dialTLSContext func(ctx context.Context, netw
 			default:
 			}
 
-			// Whenever the TLS connection dies, redial a new one.
-			conn, err = dial()
-			if err != nil {
-				log.Errorf("dial tls: %v", err)
-				break
-			}
-
-			select {
-			case <-c.Closed():
-				conn.Close()
-				return
-			default:
-			}
-			c.setConn(conn)
+			// Whenever the connection dies, redial a new one.
+			conn = nil
 		}
-	}()
-	return c, nil
+	}
 }
 
 func (c *TLSPacketConn) setConn(conn net.Conn) {
 	c.connMu.Lock()
-	c.conn = conn
+	c.conns[conn] = struct{}{}
 	c.connMu.Unlock()
 }
 
 func (c *TLSPacketConn) clearConn(conn net.Conn) {
 	c.connMu.Lock()
-	if c.conn == conn {
-		c.conn = nil
-	}
+	delete(c.conns, conn)
 	c.connMu.Unlock()
 }
 
 func (c *TLSPacketConn) closeActiveConn() {
 	c.connMu.Lock()
-	conn := c.conn
-	c.conn = nil
+	conns := c.conns
+	c.conns = make(map[net.Conn]struct{})
 	c.connMu.Unlock()
-	if conn != nil {
+	for conn := range conns {
 		conn.Close()
 	}
 }

@@ -339,11 +339,7 @@ func (t *Tunnel) InitiateResolverConnection() error {
 		// Plain DNS over TCP (RFC 7766): same length-prefixed framing as
 		// DoT, without TLS. Reuse TLSPacketConn with a plain dialer.
 		t.remoteAddr = turbotunnel.DummyAddr{}
-		dialTCPContext := func(ctx context.Context, network, addr string) (net.Conn, error) {
-			var d net.Dialer
-			return d.DialContext(ctx, network, addr)
-		}
-		conn, err := NewTLSPacketConn(r.ResolverAddr, dialTCPContext, t.effectivePacketQueueSize(), t.effectiveQueueOverflowMode())
+		conn, err := NewTCPPacketConn(r.ResolverAddr, t.effectivePacketQueueSize(), t.effectiveQueueOverflowMode())
 		if err != nil {
 			return err
 		}

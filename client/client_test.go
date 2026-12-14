@@ -2,7 +2,11 @@ package client
 
 import (
 	"bytes"
+	"context"
+	"errors"
+	"strings"
 	"testing"
+	"time"
 
 	"github.com/net2share/vaydns/dns"
 )
@@ -118,5 +122,42 @@ func TestDNSNameCapacityBoundaryConditions(t *testing.T) {
 	capacitySingleLabel := DNSNameCapacity(domain, 0, 1)
 	if capacitySingleLabel >= capacityManyLabels {
 		t.Errorf("single label capacity %d should be < unlimited %d", capacitySingleLabel, capacityManyLabels)
+	}
+}
+
+// TestListenAndServeContextCancel checks that cancelling the context
+// interrupts an in-flight session handshake against an unreachable
+// resolver instead of waiting out the handshake timeout.
+func TestListenAndServeContextCancel(t *testing.T) {
+	resolver, err := NewResolver(ResolverTypeUDP, "127.0.0.1:9")
+	if err != nil {
+		t.Fatalf("NewResolver: %v", err)
+	}
+	server, err := NewTunnelServer("v.example.com", strings.Repeat("ab", 32))
+	if err != nil {
+		t.Fatalf("NewTunnelServer: %v", err)
+	}
+	tunnel, err := NewTunnel(resolver, server)
+	if err != nil {
+		t.Fatalf("NewTunnel: %v", err)
+	}
+	tunnel.HandshakeTimeout = time.Minute
+
+	ctx, cancel := context.WithCancel(context.Background())
+	errCh := make(chan error, 1)
+	go func() {
+		errCh <- tunnel.ListenAndServeContext(ctx, "127.0.0.1:0")
+	}()
+
+	time.Sleep(200 * time.Millisecond)
+	cancel()
+
+	select {
+	case err := <-errCh:
+		if !errors.Is(err, context.Canceled) {
+			t.Errorf("ListenAndServeContext returned %v, want context.Canceled", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("ListenAndServeContext did not return within 5s of cancel")
 	}
 }

@@ -206,6 +206,14 @@ type Tunnel struct {
 	KCPWindowSize        int                           // default: PacketQueueSize/2
 	QueueOverflowMode    turbotunnel.QueueOverflowMode // default: drop
 
+	// OnSessionEstablished, if set, is called by ListenAndServe (and
+	// ListenAndServeContext) after each successful session creation,
+	// including automatic reconnects. It runs on the ListenAndServe
+	// goroutine, so it must return promptly and must not call back into
+	// the Tunnel. Set it before calling ListenAndServe; changing it
+	// while ListenAndServe is running is not safe.
+	OnSessionEstablished func()
+
 	// internal state
 	wireConfig    turbotunnel.WireConfig
 	forgedStats   *ForgedStats
@@ -427,8 +435,25 @@ func (t *Tunnel) InitiateNoiseChannel() error {
 // It sets a deadline before the handshake and clears it after, so the
 // deadline does not affect subsequent reads/writes on the connection.
 func noiseHandshake(conn *kcp.UDPSession, pubkey []byte, timeout time.Duration) (io.ReadWriteCloser, error) {
+	return noiseHandshakeContext(context.Background(), conn, pubkey, timeout)
+}
+
+// noiseHandshakeContext is noiseHandshake with cancellation: if ctx is
+// cancelled while the handshake is in flight, the connection deadline is
+// moved into the past so the blocked handshake read/write fails promptly
+// instead of waiting for the full handshake timeout.
+func noiseHandshakeContext(ctx context.Context, conn *kcp.UDPSession, pubkey []byte, timeout time.Duration) (io.ReadWriteCloser, error) {
 	conn.SetDeadline(time.Now().Add(timeout))
+	done := make(chan struct{})
+	go func() {
+		select {
+		case <-ctx.Done():
+			conn.SetDeadline(time.Now())
+		case <-done:
+		}
+	}()
 	rw, err := noise.NewClient(conn, pubkey)
+	close(done)
 	conn.SetDeadline(time.Time{}) // clear deadline
 	if err != nil {
 		return nil, fmt.Errorf("noise handshake: %v", err)
@@ -607,6 +632,27 @@ func (t *Tunnel) resetTransportLayers() error {
 // tunnel with automatic session reconnection. This is the main entry point
 // for the CLI.
 func (t *Tunnel) ListenAndServe(listenAddr string) error {
+	return t.ListenAndServeContext(context.Background(), listenAddr)
+}
+
+// sleepContext sleeps for d, returning false if ctx is cancelled first.
+func sleepContext(ctx context.Context, d time.Duration) bool {
+	timer := time.NewTimer(d)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return false
+	case <-timer.C:
+		return true
+	}
+}
+
+// ListenAndServeContext is ListenAndServe with cancellation. Cancelling ctx
+// closes the local listener, interrupts reconnect backoff sleeps and any
+// in-flight session handshake, tears down the current session and transport
+// layers, and returns ctx.Err(). Existing forwarded connections are not
+// waited for; their streams are closed with the session.
+func (t *Tunnel) ListenAndServeContext(ctx context.Context, listenAddr string) error {
 	t.applyDefaults()
 
 	localAddr, err := net.ResolveTCPAddr("tcp", listenAddr)
@@ -629,19 +675,40 @@ func (t *Tunnel) ListenAndServe(listenAddr string) error {
 	defer ln.Close()
 	defer t.closeTransportLayers()
 
+	// Close the listener on cancellation so a blocked Accept returns
+	// promptly even if SessionCheckInterval is large.
+	watcherDone := make(chan struct{})
+	defer close(watcherDone)
+	go func() {
+		select {
+		case <-ctx.Done():
+			ln.Close()
+		case <-watcherDone:
+		}
+	}()
+
 	var sem chan struct{}
 	if t.MaxStreams > 0 {
 		sem = make(chan struct{}, t.MaxStreams)
 	}
 
 	for {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+
 		// Rebuild the transport stack from the resolver upward.
 		var transportErrCh <-chan error
 		delay := t.ReconnectMinDelay
 		for {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
 			if err := t.resetTransportLayers(); err != nil {
 				log.Warnf("transport rebuild failed: %v; retrying in %v", err, delay)
-				time.Sleep(delay)
+				if !sleepContext(ctx, delay) {
+					return ctx.Err()
+				}
 				delay *= 2
 				if delay > t.ReconnectMaxDelay {
 					delay = t.ReconnectMaxDelay
@@ -657,16 +724,37 @@ func (t *Tunnel) ListenAndServe(listenAddr string) error {
 		var sess *smux.Session
 		delay = t.ReconnectMinDelay
 		for {
-			conn, sess, err = t.createSession(mtu)
+			if err := ctx.Err(); err != nil {
+				t.closeTransportLayers()
+				return err
+			}
+			conn, sess, err = t.createSession(ctx, mtu)
 			if err == nil {
 				break
 			}
+			if err := ctx.Err(); err != nil {
+				t.closeTransportLayers()
+				return err
+			}
 			log.Warnf("session creation failed: %v; retrying in %v", err, delay)
-			time.Sleep(delay)
+			if !sleepContext(ctx, delay) {
+				t.closeTransportLayers()
+				return ctx.Err()
+			}
 			delay *= 2
 			if delay > t.ReconnectMaxDelay {
 				delay = t.ReconnectMaxDelay
 			}
+		}
+
+		if err := ctx.Err(); err != nil {
+			sess.Close()
+			conn.Close()
+			t.closeTransportLayers()
+			return err
+		}
+		if t.OnSessionEstablished != nil {
+			t.OnSessionEstablished()
 		}
 
 		sessDone := sess.CloseChan()
@@ -679,6 +767,8 @@ func (t *Tunnel) ListenAndServe(listenAddr string) error {
 			if err != nil {
 				if ne, ok := err.(net.Error); ok && ne.Timeout() {
 					select {
+					case <-ctx.Done():
+						sessionAlive = false
 					case <-sessDone:
 						sessionAlive = false
 					case tErr := <-transportErrCh:
@@ -691,10 +781,17 @@ func (t *Tunnel) ListenAndServe(listenAddr string) error {
 				sess.Close()
 				conn.Close()
 				t.closeTransportLayers()
+				if err := ctx.Err(); err != nil {
+					return err
+				}
 				return err
 			}
 
 			select {
+			case <-ctx.Done():
+				local.Close()
+				sessionAlive = false
+				continue
 			case <-sessDone:
 				local.Close()
 				sessionAlive = false
@@ -720,15 +817,18 @@ func (t *Tunnel) ListenAndServe(listenAddr string) error {
 			}(sess, conv)
 		}
 
-		log.Warnf("session %08x closed, reconnecting", conv)
 		sess.Close()
 		conn.Close()
 		t.closeTransportLayers()
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		log.Warnf("session %08x closed, reconnecting", conv)
 	}
 }
 
 // createSession creates a KCP+Noise+smux session (used by ListenAndServe).
-func (t *Tunnel) createSession(mtu int) (*kcp.UDPSession, *smux.Session, error) {
+func (t *Tunnel) createSession(ctx context.Context, mtu int) (*kcp.UDPSession, *smux.Session, error) {
 	conn, err := kcp.NewConn2(t.remoteAddr, nil, 0, 0, t.dnsPacketConn)
 	if err != nil {
 		return nil, nil, fmt.Errorf("opening KCP conn: %v", err)
@@ -742,7 +842,7 @@ func (t *Tunnel) createSession(mtu int) (*kcp.UDPSession, *smux.Session, error) 
 		return nil, nil, fmt.Errorf("failed to set KCP MTU to %d", mtu)
 	}
 
-	rw, err := noiseHandshake(conn, t.TunnelServer.decodedNoisePubKey, t.HandshakeTimeout)
+	rw, err := noiseHandshakeContext(ctx, conn, t.TunnelServer.decodedNoisePubKey, t.HandshakeTimeout)
 	if err != nil {
 		conn.Close()
 		return nil, nil, err

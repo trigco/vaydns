@@ -19,8 +19,8 @@ func TestParseConfigDefaults(t *testing.T) {
 	if cfg.transport != "udp" {
 		t.Errorf("transport = %q, want udp", cfg.transport)
 	}
-	if cfg.resolverAddr != "8.8.8.8:53" {
-		t.Errorf("resolverAddr = %q, want 8.8.8.8:53", cfg.resolverAddr)
+	if cfg.resolvers[0].addr != "8.8.8.8:53" {
+		t.Errorf("resolverAddr = %q, want 8.8.8.8:53", cfg.resolvers[0].addr)
 	}
 	if cfg.socksAddr != "127.0.0.1:1080" {
 		t.Errorf("socksAddr = %q, want 127.0.0.1:1080", cfg.socksAddr)
@@ -123,8 +123,8 @@ func TestParseConfigNormalization(t *testing.T) {
 			if err != nil {
 				t.Fatalf("parseConfig(%s): %v", jsonStr, err)
 			}
-			if cfg.resolverAddr != tc.wantResolver {
-				t.Errorf("resolverAddr = %q, want %q", cfg.resolverAddr, tc.wantResolver)
+			if cfg.resolvers[0].addr != tc.wantResolver {
+				t.Errorf("resolverAddr = %q, want %q", cfg.resolvers[0].addr, tc.wantResolver)
 			}
 			if tc.wantTypes != "" && strings.Join(cfg.recordTypes, ",") != tc.wantTypes {
 				t.Errorf("recordTypes = %v, want %s", cfg.recordTypes, tc.wantTypes)
@@ -258,7 +258,7 @@ func TestStartFailoverAllTypesFail(t *testing.T) {
 	}
 
 	events := rec.waitFor(t, StateError, 10*time.Second)
-	want := []string{"connecting:txt", "connecting:null", "error:"}
+	want := []string{"connecting:txt", "error:"} // parallel probe: one connecting event
 	if strings.Join(events, ",") != strings.Join(want, ",") {
 		t.Errorf("events = %v, want %v", events, want)
 	}

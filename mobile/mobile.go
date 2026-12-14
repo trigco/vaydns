@@ -89,12 +89,26 @@ func RecordTypes() string {
 	return strings.Join(dns.RecordTypeNames(), ",")
 }
 
+type resolverEntry struct {
+	label string // as entered by the user, for status messages
+	addr  string // normalized for the transport
+}
+
+type combo struct {
+	recordType string
+	resolver   resolverEntry
+}
+
+func (c combo) String() string {
+	return strings.ToUpper(c.recordType) + " via " + c.resolver.label
+}
+
 // config is the validated, normalized form of the JSON config.
 type config struct {
 	domain         string
 	publicKey      string
-	transport      string // "udp", "doh" or "dot"
-	resolverAddr   string // normalized for the transport
+	transport      string          // "udp", "doh" or "dot"
+	resolvers      []resolverEntry // normalized for the transport, primary first
 	recordTypes    []string
 	socksAddr      string
 	connectTimeout time.Duration
@@ -106,6 +120,7 @@ type rawConfig struct {
 	Domain                string   `json:"domain"`
 	PublicKey             string   `json:"publicKey"`
 	Resolver              string   `json:"resolver"`
+	Resolvers             []string `json:"resolvers"`
 	Transport             string   `json:"transport"`
 	RecordTypes           []string `json:"recordTypes"`
 	SocksAddr             string   `json:"socksAddr"`
@@ -153,15 +168,29 @@ func parseConfig(configJSON string) (config, error) {
 		return config{}, err
 	}
 
-	resolver := strings.TrimSpace(raw.Resolver)
-	if resolver == "" {
-		resolver = defaultResolver
+	resolverList := raw.Resolvers
+	if len(resolverList) == 0 && strings.TrimSpace(raw.Resolver) != "" {
+		resolverList = []string{raw.Resolver}
 	}
-	addr, err := normalizeResolver(cfg.transport, resolver)
-	if err != nil {
-		return config{}, err
+	if len(resolverList) == 0 {
+		resolverList = []string{defaultResolver}
 	}
-	cfg.resolverAddr = addr
+	seenResolver := make(map[string]bool)
+	for _, r := range resolverList {
+		r = strings.TrimSpace(r)
+		if r == "" || seenResolver[r] {
+			continue
+		}
+		seenResolver[r] = true
+		addr, err := normalizeResolver(cfg.transport, r)
+		if err != nil {
+			return config{}, err
+		}
+		cfg.resolvers = append(cfg.resolvers, resolverEntry{label: r, addr: addr})
+	}
+	if len(cfg.resolvers) == 0 {
+		return config{}, errors.New("at least one resolver is required")
+	}
 
 	seen := make(map[string]bool)
 	for _, rt := range raw.RecordTypes {
@@ -426,8 +455,10 @@ func report(cb Callback, state, message, recordType string) {
 	}
 }
 
-// run tries each record type in order until one establishes a session or
-// all fail. It owns the final state report and the running flag.
+// run probes every record-type x resolver combination in parallel (capped)
+// and keeps the first session that establishes; if that session later dies
+// for good, the remaining combinations are tried in order. With a single
+// combination it behaves like a plain sequential attempt.
 func run(ctx context.Context, cfg config, cb Callback, done chan struct{}, gen int) {
 	finalState := StateError
 	defer func() {
@@ -436,25 +467,60 @@ func run(ctx context.Context, cfg config, cb Callback, done chan struct{}, gen i
 		cancelRun = nil
 		runDone = nil
 		if finalState == StateDisconnected && runGen == gen {
-			// Already reported; a later Stop should be a silent no-op.
-			// After StateError the callback is kept so Stop can report
-			// StateDisconnected once.
 			lastCallback = nil
 		}
 		mu.Unlock()
 		close(done)
 	}()
 
-	var lastErr error
-	for i, rt := range cfg.recordTypes {
+	var combos []combo
+	for _, rt := range cfg.recordTypes {
+		for _, r := range cfg.resolvers {
+			combos = append(combos, combo{recordType: rt, resolver: r})
+		}
+	}
+
+	ordered := combos
+	if len(combos) > 1 {
+		report(cb, StateConnecting,
+			fmt.Sprintf("Trying %d record types x %d resolvers in parallel…",
+				len(cfg.recordTypes), len(cfg.resolvers)), combos[0].recordType)
+		winner, ok := probeParallel(ctx, cfg, combos)
 		if ctx.Err() != nil {
 			finalState = StateDisconnected
 			report(cb, StateDisconnected, "Stopped", "")
 			return
 		}
-		report(cb, StateConnecting,
-			fmt.Sprintf("Connecting via %s (%d/%d)…", strings.ToUpper(rt), i+1, len(cfg.recordTypes)), rt)
-		err := attempt(ctx, cfg, rt, cb)
+		if !ok {
+			report(cb, StateError,
+				fmt.Sprintf("All %d combinations failed (no session within %s)",
+					len(combos), cfg.connectTimeout), "")
+			return
+		}
+		// Winner first, then the rest as failover.
+		ordered = []combo{winner}
+		for _, c := range combos {
+			if c != winner {
+				ordered = append(ordered, c)
+			}
+		}
+	}
+
+	var lastErr error
+	for i, c := range ordered {
+		if ctx.Err() != nil {
+			finalState = StateDisconnected
+			report(cb, StateDisconnected, "Stopped", "")
+			return
+		}
+		if len(ordered) > 1 && i > 0 {
+			report(cb, StateConnecting,
+				fmt.Sprintf("Failing over to %s (%d/%d)…", c, i+1, len(ordered)), c.recordType)
+		} else if len(ordered) == 1 {
+			report(cb, StateConnecting,
+				fmt.Sprintf("Connecting via %s…", c), c.recordType)
+		}
+		_, err := attempt(ctx, cfg, c, cfg.socksAddr, cb, true)
 		if ctx.Err() != nil {
 			finalState = StateDisconnected
 			report(cb, StateDisconnected, "Stopped", "")
@@ -467,31 +533,71 @@ func run(ctx context.Context, cfg config, cb Callback, done chan struct{}, gen i
 	}
 
 	report(cb, StateError,
-		fmt.Sprintf("All record types failed: %v", lastErr), "")
+		fmt.Sprintf("All combinations failed: %v", lastErr), "")
 }
 
-// attempt runs one record type until the parent context is cancelled, the
+// probeParallel races all combinations on ephemeral SOCKS ports; the first
+// established session wins and the rest are cancelled.
+func probeParallel(ctx context.Context, cfg config, combos []combo) (combo, bool) {
+	probeCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	type result struct {
+		c  combo
+		ok bool
+	}
+	results := make(chan result, len(combos))
+	sem := make(chan struct{}, 8)
+	for _, c := range combos {
+		go func(c combo) {
+			select {
+			case sem <- struct{}{}:
+			case <-probeCtx.Done():
+				results <- result{c, false}
+				return
+			}
+			defer func() { <-sem }()
+			connected, _ := attempt(probeCtx, cfg, c, "127.0.0.1:0", nil, false)
+			results <- result{c, connected}
+		}(c)
+	}
+	for range combos {
+		select {
+		case r := <-results:
+			if r.ok {
+				return r.c, true
+			}
+		case <-ctx.Done():
+			return combo{}, false
+		}
+	}
+	return combo{}, false
+}
+
+// attempt runs one combination until the parent context is cancelled, the
 // connect timeout expires before a session is established, or the listener
-// fails. Once connected it blocks inside ListenAndServeContext, which
-// reconnects internally, until Stop cancels ctx.
-func attempt(ctx context.Context, cfg config, recordType string, cb Callback) error {
-	resolver, err := client.NewResolver(client.ResolverType(cfg.transport), cfg.resolverAddr)
+// fails. In probe mode (reportConnected=false) it returns as soon as the
+// session is established. Otherwise, once connected it blocks inside
+// ListenAndServeContext, which reconnects internally, until Stop cancels ctx.
+func attempt(ctx context.Context, cfg config, c combo, socksAddr string, cb Callback, reportConnected bool) (bool, error) {
+	resolver, err := client.NewResolver(client.ResolverType(cfg.transport), c.resolver.addr)
 	if err != nil {
-		return err
+		return false, err
 	}
 	server, err := client.NewTunnelServer(cfg.domain, cfg.publicKey)
 	if err != nil {
-		return err
+		return false, err
 	}
-	server.RecordType = recordType
+	server.RecordType = c.recordType
 
 	tunnel, err := client.NewTunnel(resolver, server)
 	if err != nil {
-		return err
+		return false, err
 	}
-	// Bound each handshake by the connect timeout so a dead record type
-	// fails over promptly instead of waiting out the client default.
 	tunnel.HandshakeTimeout = cfg.connectTimeout
+	// Keep the session warm so middleboxes/OEM power saving do not kill an
+	// idle tunnel after a minute: frequent smux keepalives, generous idle.
+	tunnel.KeepAlive = time.Second
+	tunnel.IdleTimeout = 60 * time.Second
 
 	attemptCtx, cancelAttempt := context.WithCancel(ctx)
 	defer cancelAttempt()
@@ -500,12 +606,18 @@ func attempt(ctx context.Context, cfg config, recordType string, cb Callback) er
 	var connectedOnce sync.Once
 	tunnel.OnSessionEstablished = func() {
 		connectedOnce.Do(func() { close(connected) })
-		report(cb, StateConnected,
-			fmt.Sprintf("Connected via %s", strings.ToUpper(recordType)), recordType)
+		if reportConnected {
+			report(cb, StateConnected,
+				fmt.Sprintf("Connected via %s · %s · resolver %s",
+					strings.ToUpper(c.recordType), strings.ToUpper(cfg.transport), c.resolver.label),
+				c.recordType)
+		} else {
+			// Probe succeeded; tear this attempt down, the winner is
+			// restarted on the real SOCKS address by run().
+			cancelAttempt()
+		}
 	}
 
-	// Fail over if no session is established within the connect timeout.
-	// The timer is a no-op once connected.
 	timer := time.AfterFunc(cfg.connectTimeout, func() {
 		select {
 		case <-connected:
@@ -515,21 +627,27 @@ func attempt(ctx context.Context, cfg config, recordType string, cb Callback) er
 	})
 	defer timer.Stop()
 
-	err = tunnel.ListenAndServeContext(attemptCtx, cfg.socksAddr)
-	if ctx.Err() != nil {
-		return ctx.Err()
-	}
+	err = tunnel.ListenAndServeContext(attemptCtx, socksAddr)
+	wasConnected := false
 	select {
 	case <-connected:
-		// Was connected; the listener or session machinery failed.
+		wasConnected = true
+	default:
+	}
+	if ctx.Err() != nil {
+		return wasConnected, ctx.Err()
+	}
+	if wasConnected {
+		if !reportConnected {
+			return true, nil
+		}
 		if err == nil {
 			err = errors.New("tunnel exited unexpectedly")
 		}
-		return fmt.Errorf("%s: %w", recordType, err)
-	default:
-		if attemptCtx.Err() != nil {
-			return fmt.Errorf("%s: no session within %s", recordType, cfg.connectTimeout)
-		}
-		return fmt.Errorf("%s: %w", recordType, err)
+		return true, fmt.Errorf("%s: %w", c, err)
 	}
+	if attemptCtx.Err() != nil {
+		return false, fmt.Errorf("%s: no session within %s", c, cfg.connectTimeout)
+	}
+	return false, fmt.Errorf("%s: %w", c, err)
 }

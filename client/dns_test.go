@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/net2share/vaydns/dns"
+	"github.com/net2share/vaydns/turbotunnel"
 )
 
 func allPackets(buf []byte) ([][]byte, error) {
@@ -75,14 +76,22 @@ func TestRateLimiter(t *testing.T) {
 		t.Fatal("expected non-nil rate limiter")
 	}
 
-	// Should be able to consume the initial burst quickly
+	// Burst capacity is rate/10 = 10 tokens: first 10 are instant,
+	// the next 40 refill at 100/s and take ~400ms. (Previously
+	// capacity == rate let short transfers flood at full burst.)
 	start := time.Now()
-	for i := 0; i < 50; i++ {
+	for i := 0; i < 10; i++ {
 		rl.Wait()
 	}
-	elapsed := time.Since(start)
-	if elapsed > 200*time.Millisecond {
-		t.Errorf("initial burst of 50 at 100 rps took %v, expected < 200ms", elapsed)
+	if elapsed := time.Since(start); elapsed > 100*time.Millisecond {
+		t.Errorf("initial burst of 10 at 100 rps took %v, expected < 100ms", elapsed)
+	}
+	start = time.Now()
+	for i := 0; i < 40; i++ {
+		rl.Wait()
+	}
+	if elapsed := time.Since(start); elapsed < 300*time.Millisecond {
+		t.Errorf("40 tokens at 100 rps took %v, expected >= ~400ms (pacing must engage)", elapsed)
 	}
 }
 
@@ -134,4 +143,52 @@ func TestLabelConstraints(t *testing.T) {
 		t.Logf("maxQnameLen=%d maxNumLabels=%d domain=%s: maxEncoded=%d queryNameLen=%d",
 			tc.maxQnameLen, tc.maxNumLabels, tc.domainStr, maxEncoded, queryNameLen)
 	}
+}
+
+// A local resolver that truncates large answers returns TC=1 with the
+// answer stripped: counted as truncated + empty, never as payload.
+func TestRecvLoopCountsTruncatedAndErrorResponses(t *testing.T) {
+	domain, err := dns.ParseName("v.example.com")
+	if err != nil {
+		t.Fatal(err)
+	}
+	transport := newFake()
+	c := NewDNSPacketConn(transport, turbotunnel.DummyAddr{}, domain, nil, 101, 0,
+		turbotunnel.WireConfig{ClientIDSize: 2}, nil, dns.RRTypeTXT, 64, turbotunnel.QueueOverflowDrop)
+	defer c.Close()
+
+	mk := func(flags uint16, withAnswer bool) []byte {
+		m := &dns.Message{ID: 1, Flags: flags,
+			Question: []dns.Question{{Name: domain, Type: dns.RRTypeTXT, Class: dns.ClassIN}}}
+		if withAnswer {
+			// Length-prefixed packet: one 3-byte KCP-ish packet.
+			payload := []byte{0, 3, 'a', 'b', 'c'}
+			m.Answer = []dns.RR{{Name: domain, Type: dns.RRTypeTXT,
+				Class: dns.ClassIN, Data: dns.EncodeRDataTXT(payload)}}
+		}
+		buf, err := m.WireFormat()
+		if err != nil {
+			t.Fatal(err)
+		}
+		return buf
+	}
+	transport.inbound <- mk(0x8380, true)  // QR+TC+RD+RA, answer present
+	transport.inbound <- mk(0x8380, false) // QR+TC, answer stripped
+	transport.inbound <- mk(0x8182, false) // QR+RD+RA+SERVFAIL
+
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		s := c.Stats()
+		if s.TruncatedResponses == 2 && s.ErrorResponses == 1 {
+			if s.Responses != 2 || s.EmptyResponses != 1 || s.RespPayloadBytes != 5 {
+				t.Errorf("stats = %+v, want responses=2 empty=1 payload=5", s)
+			}
+			if s.MaxResponseBytes == 0 {
+				t.Errorf("maxResponseBytes not tracked: %+v", s)
+			}
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Errorf("stats = %+v, want truncated=2 error=1", c.Stats())
 }

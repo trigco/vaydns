@@ -5,7 +5,11 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"github.com/net2share/vaydns/client"
+	log "github.com/sirupsen/logrus"
 	"io"
+	"math"
+	"math/rand"
 	"net"
 	"sort"
 	"strconv"
@@ -33,22 +37,338 @@ type sessionInfo struct {
 	combo combo
 	addr  string
 	mtu   int // working MTU level for this pipe (512/1000/1232/1400)
+	stats *pipeStats
+	// transportStats, when set, returns live per-resolver striping
+	// stats for status display (nil for single-resolver sessions).
+	transportStats func() []client.TransportStat
+}
+
+// pipeStats tracks one pipe (record type x resolver) across reconnects so
+// pick() can prefer pipes that actually move bytes, and so the status
+// string can show per-pipe latency/throughput (HANDOVER Phase 1, and the
+// diagnostic prerequisite for the §8.3 aggregation cap: with these numbers
+// we can tell a slow pipe from a shared carrier/resolver rate cap).
+type pipeStats struct {
+	bytesUp   atomic.Uint64
+	bytesDown atomic.Uint64
+	picks     atomic.Uint64
+
+	mu             sync.Mutex
+	connectLatency time.Duration // EWMA of attempt->session-established
+	attempts       int
+	errors         int
+	retries        int
+	activeFlows    int
+	ewmaBps        float64 // EWMA payload throughput, bytes/sec, up+down
+	lastSample     time.Time
+	lastSampleByte uint64
+	lastActivity   time.Time
+	errEWMA        float64 // decaying recent-error score
+	lastError      time.Time
+}
+
+const (
+	// Throughput EWMA time constant: long enough to smooth DNS burstiness,
+	// short enough to follow a pipe going bad within a download.
+	throughputTau = 5 * time.Second
+	// Recent errors stop penalizing a pipe after about a minute.
+	errorTau = 60 * time.Second
+	// Exploration floor: this share of picks is uniform across live pipes,
+	// so a pipe whose stats went stale (or that was unlucky early) keeps
+	// getting flows and can prove itself again. Prevents starvation and
+	// the oscillation of pure best-pipe selection.
+	exploreEpsilon = 0.15
+	// Prior throughput assumed for a pipe with no byte samples yet, scaled
+	// down by connect latency. Keeps cold start close to round-robin.
+	priorBps = 64 * 1024
+)
+
+func (s *pipeStats) recordConnect(latency time.Duration) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if latency > 0 {
+		if s.connectLatency == 0 {
+			s.connectLatency = latency
+		} else {
+			s.connectLatency = (3*s.connectLatency + latency) / 4
+		}
+	}
+}
+
+func (s *pipeStats) recordAttempt(retry bool) {
+	s.mu.Lock()
+	s.attempts++
+	if retry {
+		s.retries++
+	}
+	s.mu.Unlock()
+}
+
+func (s *pipeStats) recordError(now time.Time) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.errors++
+	s.errEWMA = s.errScoreAt(now) + 1
+	s.lastError = now
+}
+
+// errScoreAt decays the recent-error score to now. Caller holds s.mu.
+func (s *pipeStats) errScoreAt(now time.Time) float64 {
+	if s.lastError.IsZero() {
+		return 0
+	}
+	return s.errEWMA * math.Exp(-float64(now.Sub(s.lastError))/float64(errorTau))
+}
+
+func (s *pipeStats) recordBytes(up, down int, now time.Time) {
+	if up > 0 {
+		s.bytesUp.Add(uint64(up))
+	}
+	if down > 0 {
+		s.bytesDown.Add(uint64(down))
+	}
+	total := s.bytesUp.Load() + s.bytesDown.Load()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.lastActivity = now
+	if s.lastSample.IsZero() {
+		s.lastSample = now
+		s.lastSampleByte = total
+		return
+	}
+	dt := now.Sub(s.lastSample)
+	if dt < 100*time.Millisecond {
+		return // too short to sample; bytes accumulate into the next window
+	}
+	instant := float64(total-s.lastSampleByte) / dt.Seconds()
+	alpha := 1 - math.Exp(-float64(dt)/float64(throughputTau))
+	if s.ewmaBps == 0 {
+		s.ewmaBps = instant
+	} else {
+		s.ewmaBps += alpha * (instant - s.ewmaBps)
+	}
+	s.lastSample = now
+	s.lastSampleByte = total
+}
+
+// throughputAt returns the EWMA throughput decayed for idle time, so a pipe
+// that was fast minutes ago does not keep winning picks on stale stats.
+func (s *pipeStats) throughputAt(now time.Time) float64 {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.ewmaBps == 0 || s.lastActivity.IsZero() {
+		return 0
+	}
+	return s.ewmaBps * math.Exp(-float64(now.Sub(s.lastActivity))/float64(throughputTau))
+}
+
+// weight is the selection weight for pick(): sqrt of effective throughput
+// (compresses ratios, so 10x throughput earns ~3x the flows, not all of
+// them), discounted by connect latency, recent errors, and flows already
+// running on the pipe (spreads concurrent flows instead of stacking them).
+func (s *pipeStats) weight(now time.Time) float64 {
+	bps := s.throughputAt(now)
+	s.mu.Lock()
+	latency := s.connectLatency
+	active := s.activeFlows
+	errScore := s.errScoreAt(now)
+	s.mu.Unlock()
+	if bps <= 0 {
+		bps = priorBps
+		if latency > 0 {
+			bps *= float64(200*time.Millisecond) / float64(200*time.Millisecond+latency)
+		}
+	}
+	w := math.Sqrt(bps)
+	if latency > 0 {
+		w /= 1 + latency.Seconds()
+	}
+	w /= 1 + 0.5*errScore
+	// Quadratic active-flow penalty: a pipe already carrying flows has an
+	// inflated throughput EWMA (it is the only one moving bytes), so a
+	// linear penalty still stacks every concurrent flow onto it and the
+	// aggregate caps at that one pipe (observed live: 4 flows, all on the
+	// fast pipe, aggregate below single-flow). Squared, the 3rd-4th flow
+	// spills to an idle pipe.
+	w /= float64(1+active) * float64(1+active)
+	if w <= 0 || math.IsNaN(w) {
+		return 1
+	}
+	return w
+}
+
+type pipeSnapshot struct {
+	connectLatency time.Duration
+	throughputBps  float64
+	bytesUp        uint64
+	bytesDown      uint64
+	attempts       int
+	errors         int
+	retries        int
+	activeFlows    int
+}
+
+func (s *pipeStats) snapshot(now time.Time) pipeSnapshot {
+	s.mu.Lock()
+	snap := pipeSnapshot{
+		connectLatency: s.connectLatency,
+		attempts:       s.attempts,
+		errors:         s.errors,
+		retries:        s.retries,
+		activeFlows:    s.activeFlows,
+	}
+	s.mu.Unlock()
+	snap.throughputBps = s.throughputAt(now)
+	snap.bytesUp = s.bytesUp.Load()
+	snap.bytesDown = s.bytesDown.Load()
+	return snap
+}
+
+func (s *pipeStats) flowStarted() {
+	s.mu.Lock()
+	s.activeFlows++
+	s.mu.Unlock()
+}
+
+func (s *pipeStats) flowEnded() {
+	s.mu.Lock()
+	if s.activeFlows > 0 {
+		s.activeFlows--
+	}
+	s.mu.Unlock()
+}
+
+// formatSession renders one pipe for the connected status string, e.g.
+// "TXT via 8.8.8.8 MTU1400 850ms 120KB/s". The prefix is unchanged from
+// before stats existed; latency/throughput are appended only when known.
+// The app displays the message verbatim, so this stays backward-compatible.
+func formatSession(info sessionInfo, now time.Time) string {
+	s := fmt.Sprintf("%s MTU%d", info.combo.String(), info.mtu)
+	if info.stats == nil {
+		return s
+	}
+	snap := info.stats.snapshot(now)
+	if snap.connectLatency > 0 {
+		s += fmt.Sprintf(" %dms", snap.connectLatency.Milliseconds())
+	}
+	if snap.throughputBps > 0 {
+		s += " " + formatRate(snap.throughputBps)
+	}
+	if info.transportStats != nil {
+		if ts := info.transportStats(); len(ts) > 1 || (len(ts) == 1 && !ts[0].Healthy) {
+			parts := make([]string, len(ts))
+			for i, t := range ts {
+				parts[i] = t.Name + ":" + formatRate(t.DownBps)
+				if !t.Healthy && t.Reason != "" {
+					// Name the failure with its counters, e.g.
+					// 192.168.1.1:53:0B/s(no-data q=340 empty=210
+					// trunc=12 err=0 maxresp=512) — enough for the
+					// owner to report exactly how a local resolver
+					// breaks (truncation vs QTYPE filtering vs
+					// empty answers) without logcat.
+					parts[i] += fmt.Sprintf("(%s q=%d empty=%d trunc=%d err=%d maxresp=%d)",
+						t.Reason, t.Queries, t.EmptyResponses,
+						t.TruncatedResponses, t.ErrorResponses, t.MaxResponseBytes)
+				}
+			}
+			s += " [" + strings.Join(parts, " ") + "]"
+		}
+	}
+	return s
+}
+
+func formatRate(bps float64) string {
+	switch {
+	case bps >= 1024*1024:
+		return fmt.Sprintf("%.1fMB/s", bps/(1024*1024))
+	case bps >= 1024:
+		return fmt.Sprintf("%.0fKB/s", bps/1024)
+	default:
+		return fmt.Sprintf("%.0fB/s", bps)
+	}
+}
+
+// deadCombo records a combo proven dead (handshake ok, no downstream
+// payload at the lowest MTU, or no connect across the MTU ladder) so
+// diagnostics/logs/status can name it after the session is torn down.
+type deadCombo struct {
+	combo  string
+	reason string
+	at     time.Time
 }
 
 type sessionPool struct {
 	mu       sync.Mutex
-	sessions map[combo]sessionInfo
-	counter  atomic.Uint64
+	sessions map[string]sessionInfo
+	stats    map[string]*pipeStats // survives remove/re-add (reconnects)
+	dead     map[string]deadCombo
+	rng      *rand.Rand
 	onChange func([]sessionInfo)
 }
 
+func (p *sessionPool) markDead(c combo, reason string, now time.Time) {
+	p.mu.Lock()
+	if p.dead == nil {
+		p.dead = make(map[string]deadCombo)
+	}
+	p.dead[c.String()] = deadCombo{combo: c.String(), reason: reason, at: now}
+	p.mu.Unlock()
+	log.Warnf("combo dead: %s (%s)", c, reason)
+}
+
+func (p *sessionPool) deadList() []deadCombo {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	out := make([]deadCombo, 0, len(p.dead))
+	for _, d := range p.dead {
+		out = append(out, d)
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].combo < out[j].combo })
+	return out
+}
+
 func newSessionPool(onChange func([]sessionInfo)) *sessionPool {
-	return &sessionPool{sessions: make(map[combo]sessionInfo), onChange: onChange}
+	return &sessionPool{
+		sessions: make(map[string]sessionInfo),
+		stats:    make(map[string]*pipeStats),
+		rng:      rand.New(rand.NewSource(time.Now().UnixNano())),
+		onChange: onChange,
+	}
+}
+
+// statsFor returns the persistent stats for a combo, creating them on
+// first use. Safe to call before the pipe first connects.
+func (p *sessionPool) statsFor(c combo) *pipeStats {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.statsForLocked(c)
+}
+
+func (p *sessionPool) statsForLocked(c combo) *pipeStats {
+	st, ok := p.stats[c.String()]
+	if !ok {
+		st = &pipeStats{}
+		p.stats[c.String()] = st
+	}
+	return st
 }
 
 func (p *sessionPool) add(c combo, addr string, mtu int) {
+	p.addWithLatency(c, addr, mtu, 0)
+}
+
+func (p *sessionPool) addWithLatency(c combo, addr string, mtu int, latency time.Duration) {
+	p.addSession(c, addr, mtu, latency, nil)
+}
+
+func (p *sessionPool) addSession(c combo, addr string, mtu int, latency time.Duration, transportStats func() []client.TransportStat) {
+	st := p.statsFor(c)
+	if latency > 0 {
+		st.recordConnect(latency)
+	}
 	p.mu.Lock()
-	p.sessions[c] = sessionInfo{combo: c, addr: addr, mtu: mtu}
+	delete(p.dead, c.String())
+	p.sessions[c.String()] = sessionInfo{combo: c, addr: addr, mtu: mtu, stats: st, transportStats: transportStats}
 	list := p.listLocked()
 	p.mu.Unlock()
 	if p.onChange != nil {
@@ -58,11 +378,11 @@ func (p *sessionPool) add(c combo, addr string, mtu int) {
 
 func (p *sessionPool) remove(c combo) {
 	p.mu.Lock()
-	if _, ok := p.sessions[c]; !ok {
+	if _, ok := p.sessions[c.String()]; !ok {
 		p.mu.Unlock()
 		return
 	}
-	delete(p.sessions, c)
+	delete(p.sessions, c.String())
 	list := p.listLocked()
 	p.mu.Unlock()
 	if p.onChange != nil {
@@ -91,20 +411,59 @@ func (p *sessionPool) size() int {
 	return len(p.sessions)
 }
 
-// pick returns a live session SOCKS address, round-robin.
+// pick returns a live session SOCKS address, score-weighted (see
+// pipeStats.weight) with a uniform exploration floor.
 func (p *sessionPool) pick() (string, bool) {
+	info, ok := p.pickSession(nil)
+	return info.addr, ok
+}
+
+// pickSession chooses a live pipe, optionally excluding combos already
+// tried for this flow. Cold start (no byte samples) weights pipes by a
+// latency-scaled prior, which is close to round-robin fairness; the
+// epsilon-uniform share guarantees every live pipe keeps receiving flows.
+func (p *sessionPool) pickSession(exclude map[string]bool) (sessionInfo, bool) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	if len(p.sessions) == 0 {
-		return "", false
+	list := p.listLocked()
+	candidates := list[:0]
+	for _, info := range list {
+		if !exclude[info.combo.String()] {
+			candidates = append(candidates, info)
+		}
 	}
-	addrs := make([]string, 0, len(p.sessions))
-	for _, info := range p.sessions {
-		addrs = append(addrs, info.addr)
+	if len(candidates) == 0 {
+		return sessionInfo{}, false
 	}
-	sort.Strings(addrs)
-	n := p.counter.Add(1)
-	return addrs[int(n)%len(addrs)], true
+	now := time.Now()
+	var chosen sessionInfo
+	if len(candidates) == 1 || p.rng.Float64() < exploreEpsilon {
+		chosen = candidates[p.rng.Intn(len(candidates))]
+	} else {
+		weights := make([]float64, len(candidates))
+		total := 0.0
+		for i, info := range candidates {
+			w := 1.0
+			if info.stats != nil {
+				w = info.stats.weight(now)
+			}
+			weights[i] = w
+			total += w
+		}
+		r := p.rng.Float64() * total
+		chosen = candidates[len(candidates)-1]
+		for i, w := range weights {
+			r -= w
+			if r < 0 {
+				chosen = candidates[i]
+				break
+			}
+		}
+	}
+	if chosen.stats != nil {
+		chosen.stats.picks.Add(1)
+	}
+	return chosen, true
 }
 
 func freePort() (int, error) {
@@ -117,19 +476,196 @@ func freePort() (int, error) {
 	return port, nil
 }
 
-// sessionWorker keeps one combination connected, retrying with backoff
-// until ctx is cancelled. It registers in the pool while its session is up.
+// errMTUStepDown is returned by attempt when a session connected but
+// downstream data does not flow (or answers arrive truncated): the
+// handshake's small packets pass a local resolver that caps/filters
+// bulk responses, so connect success alone must not pin the MTU level.
+// sessionWorker reacts by retrying at the next lower level.
+var errMTUStepDown = errors.New("connected but no downstream data")
+
 // mtuLevels are tried in order in adaptive mode: some resolvers pass
 // 1400-byte DNS responses, others only 1000 or 512.
 var mtuLevels = []int{1400, 1232, 1000, 512}
 
-func sessionWorker(ctx context.Context, cfg config, c combo, pool *sessionPool) {
+// mtuLevelsFor returns the step-down ladder for a config MTU. A fixed
+// MTU is a cap, not a pin: levels at or below it remain available for
+// no-data/truncation step-down (previously a fixed 1400 could never
+// escape a truncating local resolver).
+func mtuLevelsFor(cfgMTU int) []int {
+	if cfgMTU <= 0 {
+		return append([]int(nil), mtuLevels...)
+	}
+	levels := []int{cfgMTU}
+	for _, l := range mtuLevels {
+		if l < cfgMTU {
+			levels = append(levels, l)
+		}
+	}
+	return levels
+}
+
+// noDataWatchdog detects connect-but-no-traffic after a session is
+// established. It triggers only when EVERY transport is bad, so one
+// dead local resolver striped with a working public one does not drag
+// the whole session's MTU down (striping health already deprioritizes
+// the dead pipe). Two signals per transport:
+//   - truncated: >=5 TC responses since connect (definitive size cap)
+//   - no-data: downstream payload has not grown for >=8s while >=20
+//     data queries were sent (empty/error answers, silent drops)
+//
+// Idle tunnels do not trigger: smux keepalive pings are data queries
+// whose pongs grow downstream payload, resetting the no-data clock.
+type noDataWatchdog struct {
+	connectedAt time.Time
+	per         map[string]*watchdogTransport
+}
+
+type watchdogTransport struct {
+	lastPayloadBytes uint64
+	lastPayloadAt    time.Time
+	dataQAtPayload   uint64
+	// Truncation is windowed, not cumulative: 5 TC responses inside
+	// one 10s window means a size cap; 5 stray TC over hours on a
+	// healthy public resolver must not step the MTU down.
+	truncWindowBase uint64
+	truncWindowAt   time.Time
+	seen            bool
+}
+
+const (
+	watchdogTruncThreshold   = 5
+	watchdogNoDataAfter      = 8 * time.Second
+	watchdogMinDataQueries   = 20
+	watchdogTruncGracePeriod = 2 * time.Second
+	watchdogTruncWindow      = 10 * time.Second
+)
+
+func newNoDataWatchdog(connectedAt time.Time) *noDataWatchdog {
+	return &noDataWatchdog{connectedAt: connectedAt, per: make(map[string]*watchdogTransport)}
+}
+
+// observe feeds one stats sample; it returns a step-down reason when
+// every transport is bad, else "".
+func (w *noDataWatchdog) observe(now time.Time, stats []client.TransportStat) string {
+	if len(stats) == 0 {
+		return ""
+	}
+	reasons := make([]string, 0, len(stats))
+	allBad := true
+	for _, t := range stats {
+		wt := w.per[t.Name]
+		if wt == nil {
+			wt = &watchdogTransport{lastPayloadAt: w.connectedAt}
+			w.per[t.Name] = wt
+		}
+		dataQ := t.Queries
+		if t.Queries > t.PollQueries {
+			dataQ = t.Queries - t.PollQueries
+		} else {
+			dataQ = 0
+		}
+		if !wt.seen || t.RespPayloadBytes < wt.lastPayloadBytes {
+			// First sample, or counters reset by an internal
+			// reconnect: re-baseline instead of comparing across
+			// transport generations.
+			wt.seen = true
+			wt.lastPayloadBytes = t.RespPayloadBytes
+			wt.lastPayloadAt = now
+			wt.dataQAtPayload = dataQ
+			wt.truncWindowBase = 0
+			wt.truncWindowAt = w.connectedAt
+			if t.TruncatedResponses < watchdogTruncThreshold {
+				wt.truncWindowBase = t.TruncatedResponses
+			}
+		} else if t.RespPayloadBytes > wt.lastPayloadBytes {
+			wt.lastPayloadBytes = t.RespPayloadBytes
+			wt.lastPayloadAt = now
+			wt.dataQAtPayload = dataQ
+		}
+		if now.Sub(wt.truncWindowAt) >= watchdogTruncWindow {
+			wt.truncWindowBase = t.TruncatedResponses
+			wt.truncWindowAt = now
+		}
+		switch {
+		case now.Sub(w.connectedAt) >= watchdogTruncGracePeriod &&
+			t.TruncatedResponses-wt.truncWindowBase >= watchdogTruncThreshold:
+			reasons = append(reasons, client.ReasonTruncated)
+		case now.Sub(w.connectedAt) >= watchdogNoDataAfter &&
+			now.Sub(wt.lastPayloadAt) >= watchdogNoDataAfter &&
+			dataQ-wt.dataQAtPayload >= watchdogMinDataQueries:
+			reason := t.Reason
+			if reason == "" {
+				reason = client.ReasonNoData
+			}
+			reasons = append(reasons, reason)
+		default:
+			allBad = false // at least one transport is carrying data
+		}
+	}
+	if !allBad {
+		return ""
+	}
+	return strings.Join(reasons, "+")
+}
+
+// comboRotator picks the next record type when the current one is
+// proven dead on the selected resolvers. Dead records cool down
+// before being probed again, so a filtered favorite (e.g. NULL on a
+// local ISP resolver) cannot flap the session back every retry, but
+// recovery is automatic if the resolver starts passing it.
+type comboRotator struct {
+	records   []string
+	deadUntil map[string]time.Time
+	cooldown  time.Duration
+}
+
+const deadRecordCooldown = 2 * time.Minute
+
+func newComboRotator(records []string) *comboRotator {
+	return &comboRotator{records: records, deadUntil: make(map[string]time.Time), cooldown: deadRecordCooldown}
+}
+
+// markDeadAndNext records current as dead and returns the next record
+// not in cooldown (favorite order preserved, wrapping). ok=false when
+// every other record is also in cooldown (or there is only one).
+func (r *comboRotator) markDeadAndNext(current string, now time.Time) (next string, ok bool) {
+	r.deadUntil[current] = now.Add(r.cooldown)
+	idx := 0
+	for i, rec := range r.records {
+		if rec == current {
+			idx = i
+			break
+		}
+	}
+	for k := 1; k < len(r.records); k++ {
+		cand := r.records[(idx+k)%len(r.records)]
+		if until, dead := r.deadUntil[cand]; !dead || !now.Before(until) {
+			return cand, true
+		}
+	}
+	return "", false
+}
+
+// sessionWorker keeps one combination connected, retrying with backoff
+// until ctx is cancelled. It registers in the pool while its session is up.
+//
+// allowRotate is true when this is the only session (striped
+// multi-resolver or 1x1): if its record type is proven dead on the
+// selected resolvers it rotates to the next selected record type.
+// Legacy (v0.8.3) ran one session per record type, so a working
+// record always carried traffic; the striped single-session mapping
+// removed that escape hatch and left users stuck on a filtered
+// favorite record. With several sessions each owns its record, so a
+// dead one instead cools down (no polling/battery burn) and probes
+// again later while siblings carry traffic.
+func sessionWorker(ctx context.Context, cfg config, c combo, pool *sessionPool, allowRotate bool) {
 	delay := time.Second
 	level := 0
-	levels := mtuLevels
-	if cfg.mtu > 0 {
-		levels = []int{cfg.mtu}
-	}
+	levels := mtuLevelsFor(cfg.mtu)
+	rotator := newComboRotator(cfg.recordTypes)
+	stats := pool.statsFor(c)
+	first := true
+	connectFails := 0 // consecutive no-connect attempts in this MTU cycle
 	for ctx.Err() == nil {
 		mtu := levels[level%len(levels)]
 		port, err := freePort()
@@ -140,21 +676,66 @@ func sessionWorker(ctx context.Context, cfg config, c combo, pool *sessionPool) 
 			continue
 		}
 		addr := net.JoinHostPort("127.0.0.1", strconv.Itoa(port))
-		connected, _ := attempt(ctx, cfg, c, addr, mtu, nil, false, func() {
-			pool.add(c, addr, mtu)
+		stats.recordAttempt(!first)
+		first = false
+		connected, err := attempt(ctx, cfg, c, addr, mtu, nil, false, func(latency time.Duration, tunnel *client.Tunnel) {
+			pool.addSession(c, addr, mtu, latency, tunnel.TransportStats)
 		})
 		pool.remove(c)
+		if err != nil && ctx.Err() == nil {
+			stats.recordError(time.Now())
+		}
 		if ctx.Err() != nil {
 			return
 		}
-		if connected {
-			delay = time.Second
-		} else {
-			// Adaptive MTU: this resolver may cap DNS response size;
-			// step down and retry sooner.
+		dead := false
+		reason := ""
+		switch {
+		case errors.Is(err, errMTUStepDown) && level < len(levels)-1:
+			// Connected but downstream dead/truncated at this MTU
+			// (local resolver size cap): step down and retry at once.
 			level++
+			delay = time.Second
+			connectFails = 0
+		case errors.Is(err, errMTUStepDown):
+			// Dead at the lowest MTU: not a size cap, the record
+			// type/resolver path itself carries no downstream.
+			dead, reason = true, err.Error()
+		case connected:
+			delay = time.Second
+			connectFails = 0
+		default:
+			// Adaptive MTU: this resolver may cap DNS response size;
+			// step down and retry sooner. A full ladder with no
+			// connect at all also indicts the record type.
+			level++
+			connectFails++
+			if connectFails >= len(levels) {
+				dead, reason = true, "no connect across MTU ladder"
+				connectFails = 0
+			}
 			if delay < 15*time.Second {
 				delay *= 2
+			}
+		}
+		if dead {
+			pool.markDead(c, reason, time.Now())
+			level = 0
+			if allowRotate {
+				if next, ok := rotator.markDeadAndNext(c.recordType, time.Now()); ok {
+					log.Warnf("rotating record type %s -> %s (dead on selected resolvers)", c.recordType, next)
+					c.recordType = next
+					stats = pool.statsFor(c)
+					delay = time.Second
+				} else {
+					// All selected records dead/in cooldown: probe
+					// again after a pause instead of hot-looping.
+					delay = 30 * time.Second
+				}
+			} else {
+				// Sibling sessions carry traffic; cool this dead
+				// pipe down instead of polling on it.
+				delay = 60 * time.Second
 			}
 		}
 		if !sleepCtx(ctx, delay) {
@@ -315,21 +896,66 @@ func (b *balancer) handle(conn net.Conn) {
 }
 
 // dialViaSession opens a SOCKS CONNECT through a pooled session endpoint.
-// raw is ATYP+addr+port as received from the client.
+// raw is ATYP+addr+port as received from the client. The returned conn
+// counts payload bytes into the pipe's stats and releases the pipe's
+// active-flow slot on Close. Failed dials penalize the pipe and retry on
+// a different pipe when one is available.
 func (b *balancer) dialViaSession(raw []byte) (net.Conn, error) {
 	var lastErr error
+	tried := make(map[string]bool)
 	for i := 0; i < 3; i++ {
-		addr, ok := b.pool.pick()
+		info, ok := b.pool.pickSession(tried)
 		if !ok {
+			if lastErr != nil {
+				return nil, lastErr
+			}
 			return nil, errors.New("no live tunnel session")
 		}
-		conn, err := socksDial(addr, raw)
+		tried[info.combo.String()] = true
+		conn, err := socksDial(info.addr, raw)
 		if err == nil {
+			if info.stats != nil {
+				info.stats.flowStarted()
+				return &countingConn{Conn: conn, stats: info.stats}, nil
+			}
 			return conn, nil
+		}
+		if info.stats != nil {
+			info.stats.recordError(time.Now())
 		}
 		lastErr = err
 	}
 	return nil, lastErr
+}
+
+// countingConn counts payload bytes per direction into pipeStats. Read is
+// downstream (tunnel -> client), Write is upstream (client -> tunnel).
+type countingConn struct {
+	net.Conn
+	stats *pipeStats
+	once  sync.Once
+}
+
+func (c *countingConn) Read(p []byte) (int, error) {
+	n, err := c.Conn.Read(p)
+	if n > 0 {
+		c.stats.recordBytes(0, n, time.Now())
+	}
+	return n, err
+}
+
+func (c *countingConn) Write(p []byte) (int, error) {
+	n, err := c.Conn.Write(p)
+	if n > 0 {
+		c.stats.recordBytes(n, 0, time.Now())
+	}
+	return n, err
+}
+
+func (c *countingConn) Close() error {
+	err := c.Conn.Close()
+	c.once.Do(c.stats.flowEnded)
+	return err
 }
 
 func socksDial(socksAddr string, rawTarget []byte) (net.Conn, error) {

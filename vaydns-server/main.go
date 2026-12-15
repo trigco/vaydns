@@ -124,6 +124,16 @@ var (
 	// capped per client.
 	clientPayloadMu   sync.Mutex
 	clientPayloadSize = make(map[turbotunnel.ClientID]int)
+
+	// KCP retransmission tuning, set from -kcp-fast-resend /
+	// -kcp-nodelay flags. Defaults are the legacy values. Measured
+	// 2026-12-15: downstream duplicate segments ~1.85x payload bytes
+	// at fast-resend=2 with resolver-path RTT >> 30ms min-RTO, i.e.
+	// the server retransmits before ACKs can return. Raising
+	// fast-resend (or disabling nodelay, min-RTO 100ms) is the
+	// bytes-per-query lever; deploy only after A/B on one instance.
+	kcpFastResend = 2
+	kcpNoDelay    = 1
 )
 
 // base32Encoding is a base32 encoding without padding.
@@ -348,7 +358,7 @@ func acceptSessions(ln *kcp.Listener, privkey []byte, mtu int, upstream string, 
 		// maximum of local and remote static windows).
 		// Fast mode: 10ms KCP tick instead of the 100ms default, which
 		// was adding tens of ms of ping on every packet.
-		conn.SetNoDelay(1, 10, 2, 1)
+		conn.SetNoDelay(kcpNoDelay, 10, kcpFastResend, 1)
 		conn.SetWindowSize(kcpWindowSize, kcpWindowSize)
 		sessionMTU := mtu
 		if cid, ok := conn.RemoteAddr().(turbotunnel.ClientID); ok {
@@ -1268,6 +1278,8 @@ Example:
 	flag.StringVar(&recordTypeStr, "record-type", "txt", "DNS record type for downstream data (txt, null, cname, a, aaaa, mx, ns, srv, caa, ptr, dname, kx, afsdb, rt, naptr, rp, minfo, soa, nsec, rrsig, tlsa, smimea, sshfp, cert, ds, dnskey, openpgpkey, dhcid, ipseckey, csync, zonemd, svcb, https, uri, hinfo, spf)")
 	flag.IntVar(&queueSize, "queue-size", turbotunnel.QueueSize, "packet queue size for DNS tunnel transport")
 	flag.IntVar(&kcpWindowSize, "kcp-window-size", 0, "KCP send/receive window size in packets (0 = queue-size/2)")
+	flag.IntVar(&kcpFastResend, "kcp-fast-resend", 2, "KCP fast-retransmit threshold in segments (higher tolerates resolver-path reordering/RTT with fewer duplicate downstream segments)")
+	flag.IntVar(&kcpNoDelay, "kcp-nodelay", 1, "KCP nodelay mode: 1 = min RTO 30ms, 0 = min RTO 100ms")
 	flag.StringVar(&queueOverflowStr, "queue-overflow", string(turbotunnel.DefaultQueueOverflowMode), "queue overflow behavior: drop or block")
 
 	var logLevel string

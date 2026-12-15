@@ -36,6 +36,20 @@ const (
 	maxPollDelay        = 10 * time.Second
 	pollDelayMultiplier = 2.0
 
+	// Idle poll floor: when no bulk traffic has flowed recently, a
+	// send (smux keepalive ping, its pong-triggered poll) must not
+	// reset the poll delay to initPollDelay. Before this, the 1s
+	// keepalive reset the exponential backoff every second, so an
+	// idle tunnel polled at 25/50/100/200/400ms forever (~7 qps per
+	// transport) and the radio/CPU never slept — battery drain and
+	// heat with zero user traffic. Active traffic (large packet or
+	// >=idlePayloadThreshold downstream bytes) restores the fast
+	// 25ms path immediately.
+	idlePollDelay        = 500 * time.Millisecond
+	idleActivityWindow   = 3 * time.Second
+	idleDataThreshold    = 128 // bytes; keepalive KCP packets are smaller
+	idlePayloadThreshold = 512 // downstream bytes between sends
+
 	// A limit on the number of empty poll requests we may send in a burst
 	// as a result of receiving data.
 	pollLimit = 16
@@ -65,9 +79,18 @@ func NewRateLimiter(rps float64) *RateLimiter {
 	if rps <= 0 || math.IsNaN(rps) || math.IsInf(rps, 0) {
 		return nil
 	}
+	// Burst capacity is rate/10 (100ms of tokens), not a full second:
+	// with capacity == rate, a short transfer spends the whole burst
+	// instantly and pacing never engages (measured: shared-1200
+	// limiter still emitted ~2550 qps over a 0.9s download), which
+	// is exactly the query flooding a carrier cap punishes.
+	capacity := rps / 10
+	if capacity < 1 {
+		capacity = 1
+	}
 	return &RateLimiter{
-		tokens:   rps,
-		capacity: rps,
+		tokens:   capacity,
+		capacity: capacity,
 		rate:     rps,
 		lastTime: time.Now(),
 	}
@@ -186,6 +209,22 @@ type DNSPacketConn struct {
 	ednsSize int
 	// Transport error reporting for session health monitoring
 	transportErr chan error
+	// Efficiency counters (bytes-per-query diagnostics): every DNS
+	// query actually sent, how many were empty polls, responses seen,
+	// and downstream payload bytes carried by those responses.
+	queriesSent      atomic.Uint64
+	pollQueriesSent  atomic.Uint64
+	responsesSeen    atomic.Uint64
+	respPayloadBytes atomic.Uint64
+	emptyResponses   atomic.Uint64
+	// Local/ISP resolvers often pass the small handshake but break bulk
+	// downstream: they truncate large answers (TC=1, answer stripped),
+	// cap response size below the advertised EDNS size, or answer
+	// SERVFAIL/REFUSED for tunnel QTYPEs (TXT/NULL/...). Count those
+	// separately so health logic and the status string can name the
+	// failure instead of showing a connected-but-dead pipe.
+	truncatedResponses atomic.Uint64
+	maxResponseBytes   atomic.Uint64
 	// QueuePacketConn is the direct receiver of ReadFrom and WriteTo calls.
 	// recvLoop and sendLoop take the messages out of the receive and send
 	// queues and actually put them on the network.
@@ -208,14 +247,23 @@ func (c *DNSPacketConn) effectiveEDNSSize() int {
 // forgedStats is shared with the transport layer (e.g. UDPPacketConn) for
 // consistent forged response tracking; if nil, a new instance is created.
 func NewDNSPacketConn(transport net.PacketConn, addr net.Addr, domain dns.Name, rateLimiter *RateLimiter, maxQnameLen int, maxNumLabels int, wireConfig turbotunnel.WireConfig, forgedStats *ForgedStats, rrType uint16, queueSize int, overflowMode turbotunnel.QueueOverflowMode) *DNSPacketConn {
+	// Generate a new random ClientID.
+	clientID := turbotunnel.NewClientID(wireConfig.ClientIDSize)
+	return NewDNSPacketConnWithClientID(transport, addr, domain, rateLimiter, maxQnameLen, maxNumLabels, wireConfig, forgedStats, rrType, queueSize, overflowMode, clientID)
+}
+
+// NewDNSPacketConnWithClientID is NewDNSPacketConn with a caller-supplied
+// ClientID instead of a fresh random one. KCP striping (see striping.go)
+// requires every striped transport to present the SAME ClientID so the
+// server demultiplexes them into one session. Callers must ensure the
+// ClientID is not shared with any unrelated session.
+func NewDNSPacketConnWithClientID(transport net.PacketConn, addr net.Addr, domain dns.Name, rateLimiter *RateLimiter, maxQnameLen int, maxNumLabels int, wireConfig turbotunnel.WireConfig, forgedStats *ForgedStats, rrType uint16, queueSize int, overflowMode turbotunnel.QueueOverflowMode, clientID turbotunnel.ClientID) *DNSPacketConn {
 	if maxQnameLen <= 0 || maxQnameLen > 253 {
 		maxQnameLen = 253
 	}
 	if forgedStats == nil {
 		forgedStats = &ForgedStats{}
 	}
-	// Generate a new random ClientID.
-	clientID := turbotunnel.NewClientID(wireConfig.ClientIDSize)
 	if rrType == 0 {
 		rrType = dns.RRTypeTXT
 	}
@@ -270,6 +318,59 @@ func NewDNSPacketConn(transport net.PacketConn, addr net.Addr, domain dns.Name, 
 func (c *DNSPacketConn) TransportErrors() <-chan error {
 	return c.transportErr
 }
+
+// SetEDNSSize sets the advertised EDNS(0) UDP payload size (0 = default
+// 4096, values below 512 are treated as unset by effectiveEDNSSize).
+// Call before traffic starts.
+func (c *DNSPacketConn) SetEDNSSize(n int) { c.ednsSize = n }
+
+// DNSStats is a snapshot of DNSPacketConn efficiency counters.
+type DNSStats struct {
+	Queries          uint64 // DNS queries sent (data + poll)
+	PollQueries      uint64 // subset of Queries that were empty polls
+	Responses        uint64 // valid responses seen
+	EmptyResponses   uint64 // responses carrying no data packet
+	RespPayloadBytes uint64 // downstream payload bytes in responses
+	// TruncatedResponses counts responses with the TC bit set: the
+	// resolver could not (or would not) deliver the full answer over
+	// UDP at the advertised EDNS size. Definitive MTU step-down signal.
+	TruncatedResponses uint64
+	// ErrorResponses counts non-NOERROR responses (SERVFAIL/REFUSED/
+	// NXDOMAIN...): typical QTYPE filtering by a local resolver.
+	ErrorResponses uint64
+	// MaxResponseBytes is the largest response wire size seen; a value
+	// stuck at ~512 while EDNS 1400 is advertised exposes a resolver
+	// response-size cap.
+	MaxResponseBytes uint64
+}
+
+// DataQueries is the subset of queries that carried data (not polls).
+func (s DNSStats) DataQueries() uint64 {
+	if s.Queries > s.PollQueries {
+		return s.Queries - s.PollQueries
+	}
+	return 0
+}
+
+// Stats returns the efficiency counters.
+func (c *DNSPacketConn) Stats() DNSStats {
+	return DNSStats{
+		Queries:            c.queriesSent.Load(),
+		PollQueries:        c.pollQueriesSent.Load(),
+		Responses:          c.responsesSeen.Load(),
+		EmptyResponses:     c.emptyResponses.Load(),
+		RespPayloadBytes:   c.respPayloadBytes.Load(),
+		TruncatedResponses: c.truncatedResponses.Load(),
+		// Non-NOERROR responses are counted once in forgedStats,
+		// whether the UDP worker filtered them or recvLoop saw them.
+		ErrorResponses:   atomic.LoadUint64(&c.forgedStats.Total),
+		MaxResponseBytes: c.maxResponseBytes.Load(),
+	}
+}
+
+// ClientID returns the ClientID this conn presents to the server.
+// Striped transports of one session all return the same value.
+func (c *DNSPacketConn) ClientID() turbotunnel.ClientID { return c.clientID }
 
 // dnsResponsePayload extracts the downstream payload of a DNS response. It
 // returns (nil, true) when the response has a non-NoError RCODE, indicating a
@@ -379,7 +480,27 @@ func (c *DNSPacketConn) recvLoop(transport net.PacketConn) error {
 			continue
 		}
 
+		for {
+			cur := c.maxResponseBytes.Load()
+			if uint64(n) <= cur || c.maxResponseBytes.CompareAndSwap(cur, uint64(n)) {
+				break
+			}
+		}
+		if resp.Flags&0x0200 != 0 {
+			// TC=1: resolver truncated the answer. The payload (if
+			// any survives) is still processed below, but the count
+			// drives MTU step-down: retrying at the same EDNS size
+			// will keep losing every large downstream response.
+			c.truncatedResponses.Add(1)
+		}
 		payload, isForged := dnsResponsePayload(&resp, c.domain, c.rrType)
+		if !isForged {
+			c.responsesSeen.Add(1)
+			c.respPayloadBytes.Add(uint64(len(payload)))
+			if len(payload) == 0 {
+				c.emptyResponses.Add(1)
+			}
+		}
 		if isForged {
 			c.forgedStats.Record(resp.Flags & 0x000f)
 			continue
@@ -549,6 +670,28 @@ func (c *DNSPacketConn) send(transport net.PacketConn, p []byte, addr net.Addr) 
 	return err
 }
 
+// pollDelayAfterSend is the poll delay to arm after a non-timer send.
+// Idle sends keep at least idlePollDelay; active sends reset to the
+// fast initPollDelay so downstream latency is unchanged under load.
+func pollDelayAfterSend(current time.Duration, idle bool) time.Duration {
+	if !idle {
+		return initPollDelay
+	}
+	if current < idlePollDelay {
+		return idlePollDelay
+	}
+	return current
+}
+
+// shouldSkipIdlePoll reports whether a recv-triggered immediate poll
+// should be suppressed: idle (only keepalive-sized traffic recently)
+// and a query already went out within idlePollDelay, so the pong of
+// a keepalive does not spawn a poll burst.
+func shouldSkipIdlePoll(now, lastSend, lastBulkActivity time.Time) bool {
+	return now.Sub(lastBulkActivity) > idleActivityWindow &&
+		now.Sub(lastSend) < idlePollDelay
+}
+
 // sendLoop takes packets that have been written using c.WriteTo, and sends them
 // on the network using send. It also does polling with empty packets when
 // requested by pollChan or after a timeout.
@@ -558,9 +701,13 @@ func (c *DNSPacketConn) sendLoop(transport net.PacketConn, addr net.Addr) error 
 	defer pollTimer.Stop()
 	outgoing := c.QueuePacketConn.OutgoingQueue(addr)
 	closed := c.QueuePacketConn.Closed()
+	lastSend := time.Time{}
+	lastBulkActivity := time.Time{}
+	var lastPayloadBytes uint64
 	for {
 		var p []byte
 		pollTimerExpired := false
+		pollRequested := false
 		// Prioritize sending an actual data packet from outgoing. Only
 		// consider a poll when outgoing is empty.
 		select {
@@ -573,9 +720,26 @@ func (c *DNSPacketConn) sendLoop(transport net.PacketConn, addr net.Addr) error 
 				return nil
 			case p = <-outgoing:
 			case <-c.pollChan:
+				pollRequested = true
 			case <-pollTimer.C:
 				pollTimerExpired = true
 			}
+		}
+		now := time.Now()
+		if pb := c.respPayloadBytes.Load(); pb-lastPayloadBytes >= idlePayloadThreshold {
+			lastBulkActivity = now
+			lastPayloadBytes = pb
+		} else if now.Sub(lastBulkActivity) > idleActivityWindow {
+			// Idle: re-baseline so keepalive pongs cannot accumulate
+			// into a false bulk signal over minutes.
+			lastPayloadBytes = pb
+		}
+		if len(p) >= idleDataThreshold {
+			lastBulkActivity = now
+		}
+		if pollRequested && shouldSkipIdlePoll(now, lastSend, lastBulkActivity) {
+			// Keepalive pong while idle: the timer poll suffices.
+			continue
 		}
 
 		if len(p) > 0 {
@@ -597,13 +761,16 @@ func (c *DNSPacketConn) sendLoop(transport net.PacketConn, addr net.Addr) error 
 		} else {
 			// We're sending an actual data packet, or we're polling
 			// in response to a received packet. Reset the poll
-			// delay to initial.
+			// delay to initial when bulk traffic is flowing; idle
+			// keepalive-sized sends keep the idle floor so backoff
+			// survives between keepalives.
 			if !pollTimer.Stop() {
 				<-pollTimer.C
 			}
-			pollDelay = initPollDelay
+			pollDelay = pollDelayAfterSend(pollDelay, now.Sub(lastBulkActivity) > idleActivityWindow)
 		}
 		pollTimer.Reset(pollDelay)
+		lastSend = now
 
 		// Unlike in the server, in the client we assume that because
 		// the data capacity of queries is so limited, it's not worth
@@ -615,6 +782,12 @@ func (c *DNSPacketConn) sendLoop(transport net.PacketConn, addr net.Addr) error 
 		default:
 		}
 		err := c.send(transport, p, addr)
+		if err == nil {
+			c.queriesSent.Add(1)
+			if len(p) == 0 {
+				c.pollQueriesSent.Add(1)
+			}
+		}
 		if err != nil {
 			if ne, ok := err.(net.Error); ok && ne.Timeout() {
 				log.Warnf("send timeout: %v", err)

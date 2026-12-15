@@ -41,6 +41,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/net2share/vaydns/client"
@@ -94,13 +95,32 @@ type resolverEntry struct {
 	addr  string // normalized for the transport
 }
 
+// combo is one session: a record type striped across one or more
+// resolvers (Phase 1 KCP striping). resolver is the primary (first)
+// resolver, kept for status/back-compat; resolvers is the full list.
 type combo struct {
 	recordType string
 	resolver   resolverEntry
+	resolvers  []resolverEntry
 }
 
 func (c combo) String() string {
-	return strings.ToUpper(c.recordType) + " via " + c.resolver.label
+	labels := make([]string, 0, len(c.resolvers))
+	for _, r := range c.resolvers {
+		labels = append(labels, r.label)
+	}
+	if len(labels) == 0 {
+		labels = []string{c.resolver.label}
+	}
+	return strings.ToUpper(c.recordType) + " via " + strings.Join(labels, "+")
+}
+
+// resolverList returns the session's resolvers (primary first).
+func (c combo) resolverList() []resolverEntry {
+	if len(c.resolvers) > 0 {
+		return c.resolvers
+	}
+	return []resolverEntry{c.resolver}
 }
 
 // config is the validated, normalized form of the JSON config.
@@ -110,7 +130,9 @@ type config struct {
 	transport      string          // "udp", "doh" or "dot"
 	resolvers      []resolverEntry // normalized for the transport, primary first
 	recordTypes    []string
-	mtu            int // 0 = adaptive per session
+	mtu            int     // 0 = adaptive per session
+	rps            float64 // per-resolver query pacing, 0 = unlimited
+	sharedRps      float64 // total query pacing across transports, 0 = default when striped
 	socksAddr      string
 	connectTimeout time.Duration
 }
@@ -127,6 +149,8 @@ type rawConfig struct {
 	SocksAddr             string   `json:"socksAddr"`
 	ConnectTimeoutSeconds float64  `json:"connectTimeoutSeconds"`
 	MTU                   int      `json:"mtu"`
+	RPS                   float64  `json:"rps"`       // per-resolver DNS query pacing
+	SharedRPS             float64  `json:"sharedRps"` // total DNS query pacing across striped transports
 }
 
 // parseConfig validates and normalizes the JSON config. It performs no
@@ -238,6 +262,15 @@ func parseConfig(configJSON string) (config, error) {
 		return config{}, errors.New("mtu must be 0 (adaptive) or between 512 and 4096")
 	}
 	cfg.mtu = raw.MTU
+	if raw.RPS < 0 {
+		return config{}, errors.New("rps must be non-negative")
+	}
+	cfg.rps = raw.RPS
+	// sharedRps < 0 explicitly disables the default pacing below.
+	if raw.SharedRPS < -1 {
+		return config{}, errors.New("sharedRps must be -1 (disabled), 0 (default) or positive")
+	}
+	cfg.sharedRps = raw.SharedRPS
 
 	return cfg, nil
 }
@@ -462,6 +495,96 @@ func report(cb Callback, state, message, recordType string) {
 	}
 }
 
+// selectCombos picks up to limit record x resolver pipes. The main
+// diagonal comes first — (r0,s0), (r1,s1), (r2,s2), … wrapping the
+// shorter axis — so the capped subset uses as many distinct record types
+// AND distinct resolvers as possible. The previous anti-diagonal order
+// (ri+si ascending) truncated at the cap gave, for 4 records x 4
+// resolvers, [r0s0 r0s1 r1s0 r0s2]: three of four pipes on the same
+// record type and only two record types total, which looks and behaves
+// like far fewer pipes than the user selected. Remaining cells follow in
+// anti-diagonal order. Record order is favorites-first and resolver order
+// primary-first, so r0s0 is always the preferred pipe.
+func selectCombos(recordTypes []string, resolvers []resolverEntry, limit int) []combo {
+	if len(recordTypes) == 0 || len(resolvers) == 0 || limit <= 0 {
+		return nil
+	}
+	var combos []combo
+	seen := make(map[string]bool)
+	add := func(ri, si int) {
+		c := combo{recordType: recordTypes[ri], resolver: resolvers[si]}
+		if !seen[c.String()] && len(combos) < limit {
+			seen[c.String()] = true
+			combos = append(combos, c)
+		}
+	}
+	steps := len(recordTypes)
+	if len(resolvers) > steps {
+		steps = len(resolvers)
+	}
+	for k := 0; k < steps; k++ {
+		add(k%len(recordTypes), k%len(resolvers))
+	}
+	for i := 0; i < len(recordTypes)+len(resolvers); i++ {
+		for ri := range recordTypes {
+			for si := range resolvers {
+				if ri+si == i {
+					add(ri, si)
+				}
+			}
+		}
+	}
+	return combos
+}
+
+// maxStripedTransports caps total DNS transports (sessions x resolvers).
+// Device test (2026-12-15): 3 records x 4 resolvers ran 2 sessions x 4
+// resolvers = 8 polling transports and collapsed to ~600 kbps vs
+// 3 Mbps at 1x1 — query flooding / carrier qps cap / retransmission
+// contention, not a shared-cap plateau. Keep total transports <= 4.
+const maxStripedTransports = 4
+
+// selectSessions maps the user's record x resolver selection to striped
+// sessions. With multiple resolvers there is exactly ONE striped session
+// (favorite record type first, up to maxStripedTransports resolvers):
+// parallel sessions each poll independently and compete for the same
+// carrier query-rate budget, which collapsed device throughput 5x.
+// Record diversity returns in Phase 2 (unified server, multi-QTYPE
+// striping in one session). With a single resolver, legacy behavior is
+// unchanged: one session per record type, up to maxSessions.
+func selectSessions(recordTypes []string, resolvers []resolverEntry) []combo {
+	if len(recordTypes) == 0 || len(resolvers) == 0 {
+		return nil
+	}
+	if len(resolvers) > 1 {
+		if len(resolvers) > maxStripedTransports {
+			resolvers = resolvers[:maxStripedTransports]
+		}
+		return []combo{{
+			recordType: recordTypes[0],
+			resolver:   resolvers[0],
+			resolvers:  append([]resolverEntry(nil), resolvers...),
+		}}
+	}
+	sessions := len(recordTypes)
+	if sessions > maxSessions {
+		sessions = maxSessions
+	}
+	combos := make([]combo, 0, sessions)
+	for i := 0; i < sessions; i++ {
+		combos = append(combos, combo{
+			recordType: recordTypes[i],
+			resolver:   resolvers[0],
+			resolvers:  append([]resolverEntry(nil), resolvers...),
+		})
+	}
+	return combos
+}
+
+// lastPool is the most recent run's session pool, kept for diagnostics
+// and tests (per-pipe byte counts). Not part of the gomobile API.
+var lastPool *sessionPool
+
 // run starts up to maxSessions combinations as simultaneous tunnel
 // sessions behind the SOCKS balancer (see balancer.go). The first live
 // session reports Connected; the message updates as more sessions join.
@@ -481,32 +604,11 @@ func run(ctx context.Context, cfg config, cb Callback, done chan struct{}, gen i
 		close(done)
 	}()
 
-	// Interleave the matrix diagonally so every resolver and every record
-	// type gets a pipe before any is repeated: with 5 resolvers x several
-	// records, each resolver runs at its own adaptive MTU in parallel.
-	var combos []combo
-	seen := make(map[combo]bool)
-	for i := 0; i < len(cfg.recordTypes)+len(cfg.resolvers); i++ {
-		for ri, rt := range cfg.recordTypes {
-			for si, r := range cfg.resolvers {
-				if ri+si != i {
-					continue
-				}
-				c := combo{recordType: rt, resolver: r}
-				if !seen[c] {
-					seen[c] = true
-					combos = append(combos, c)
-				}
-			}
-		}
-	}
-	if len(combos) > maxSessions {
-		combos = combos[:maxSessions]
-	}
+	combos := selectSessions(cfg.recordTypes, cfg.resolvers)
 
 	var reportedMu sync.Mutex
 	everConnected := false
-	pool := newSessionPool(func(list []sessionInfo) {
+	reportConnected := func(list []sessionInfo) {
 		reportedMu.Lock()
 		defer reportedMu.Unlock()
 		if len(list) == 0 {
@@ -517,14 +619,33 @@ func run(ctx context.Context, cfg config, cb Callback, done chan struct{}, gen i
 		}
 		everConnected = true
 		names := make([]string, len(list))
+		now := time.Now()
 		for i, info := range list {
-			names[i] = fmt.Sprintf("%s MTU%d", info.combo.String(), info.mtu)
+			names[i] = formatSession(info, now)
 		}
 		report(cb, StateConnected,
 			fmt.Sprintf("Connected · %s · %d session(s): %s",
 				strings.ToUpper(cfg.transport), len(list), strings.Join(names, ", ")),
 			list[0].combo.recordType)
-	})
+	}
+	pool := newSessionPool(reportConnected)
+	lastPool = pool
+	// Refresh the connected message periodically so per-pipe throughput
+	// in the status string reflects current stats, not connect-time zeros.
+	go func() {
+		ticker := time.NewTicker(15 * time.Second)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+				if list := pool.all(); len(list) > 0 {
+					reportConnected(list)
+				}
+			}
+		}
+	}()
 
 	bal, err := startBalancer(cfg.socksAddr, pool)
 	if err != nil {
@@ -534,7 +655,7 @@ func run(ctx context.Context, cfg config, cb Callback, done chan struct{}, gen i
 	defer bal.close()
 
 	report(cb, StateConnecting,
-		fmt.Sprintf("Connecting %d session(s) in parallel (%d record types x %d resolvers)…",
+		fmt.Sprintf("Connecting %d striped session(s) in parallel (%d record types x %d resolvers)…",
 			len(combos), len(cfg.recordTypes), len(cfg.resolvers)), combos[0].recordType)
 
 	runCtx, cancelRun := context.WithCancel(ctx)
@@ -544,7 +665,7 @@ func run(ctx context.Context, cfg config, cb Callback, done chan struct{}, gen i
 		wg.Add(1)
 		go func(c combo) {
 			defer wg.Done()
-			sessionWorker(runCtx, cfg, c, pool)
+			sessionWorker(runCtx, cfg, c, pool, len(combos) == 1)
 		}(c)
 	}
 
@@ -566,13 +687,56 @@ func run(ctx context.Context, cfg config, cb Callback, done chan struct{}, gen i
 	wg.Wait()
 }
 
+// effectiveSharedRPS is the default total query pacing. Uncapped
+// polling emits ~2600-3100 qps (measured) even for ONE session: every
+// downstream packet permits an immediate poll, so a download floods
+// far past the carrier per-source-IP cap (~1000 qps effective) and
+// burns battery/heat on queries that mostly return empty. 1200 qps
+// striped measured better bytes/query (468 vs ~360); single-resolver
+// 1000 qps still carries the 3 Mbps baseline with headroom (375 KB/s
+// needs only ~400-800 responses/s at MTU 1400 payloads) while staying
+// at the carrier cap instead of 3x over it. Explicit config wins:
+// sharedRps>0 sets it, sharedRps=-1 disables, rps>0 (per-resolver)
+// replaces it.
+func effectiveSharedRPS(cfg config, numResolvers int) float64 {
+	switch {
+	case cfg.sharedRps > 0:
+		return cfg.sharedRps
+	case cfg.sharedRps < 0 || cfg.rps > 0:
+		return 0
+	case numResolvers > 1:
+		return 1200
+	default:
+		return 1000
+	}
+}
+
 // attempt runs one combination until the parent context is cancelled, the
 // connect timeout expires before a session is established, or the listener
 // fails. In probe mode (reportConnected=false) it returns as soon as the
 // session is established. Otherwise, once connected it blocks inside
 // ListenAndServeContext, which reconnects internally, until Stop cancels ctx.
-func attempt(ctx context.Context, cfg config, c combo, socksAddr string, mtu int, cb Callback, reportConnected bool, onConnected func()) (bool, error) {
-	resolver, err := client.NewResolver(client.ResolverType(cfg.transport), c.resolver.addr)
+func attempt(ctx context.Context, cfg config, c combo, socksAddr string, mtu int, cb Callback, reportConnected bool, onConnected func(latency time.Duration, tunnel *client.Tunnel)) (bool, error) {
+	attemptStart := time.Now()
+	resolvers := c.resolverList()
+	// UDP workers: legacy single-resolver keeps 100. Striped sessions
+	// share a 50-worker total budget: each worker is an in-flight DNS
+	// query, and flooding a carrier qps cap collapses goodput.
+	workers := 100
+	if len(resolvers) > 1 {
+		workers = 50 / len(resolvers)
+		if workers < 10 {
+			workers = 10
+		}
+	}
+	mkResolver := func(entry resolverEntry) (client.Resolver, error) {
+		r, err := client.NewResolver(client.ResolverType(cfg.transport), entry.addr)
+		if err == nil {
+			r.UDPWorkers = workers
+		}
+		return r, err
+	}
+	resolver, err := mkResolver(resolvers[0])
 	if err != nil {
 		return false, err
 	}
@@ -581,12 +745,26 @@ func attempt(ctx context.Context, cfg config, c combo, socksAddr string, mtu int
 		return false, err
 	}
 	server.RecordType = c.recordType
+	server.RPS = cfg.rps // per-resolver pacing (each transport own limiter)
 
 	tunnel, err := client.NewTunnel(resolver, server)
 	if err != nil {
 		return false, err
 	}
+	for _, entry := range resolvers[1:] {
+		extra, err := mkResolver(entry)
+		if err != nil {
+			return false, err
+		}
+		tunnel.ExtraResolvers = append(tunnel.ExtraResolvers, extra)
+	}
 	tunnel.HandshakeTimeout = cfg.connectTimeout
+	tunnel.SharedRPS = effectiveSharedRPS(cfg, len(resolvers))
+	if len(resolvers) > 1 {
+		// Cross-resolver reordering makes fast-resend=2 retransmit
+		// spuriously; 4 measured better bytes/query when striped.
+		tunnel.KCPFastResend = 4
+	}
 	// Throughput tuning: bigger windows/queues so downstream is not
 	// window-limited on high-RTT resolver paths.
 	tunnel.PacketQueueSize = 2048
@@ -600,8 +778,12 @@ func attempt(ctx context.Context, cfg config, c combo, socksAddr string, mtu int
 		}
 	}
 	// Keep the session warm so middleboxes/OEM power saving do not kill an
-	// idle tunnel after a minute: frequent smux keepalives, generous idle.
-	tunnel.KeepAlive = time.Second
+	// idle tunnel: smux keepalive every 5s (was 1s — each ping is a DNS
+	// data query plus a pong-triggered poll, and it reset the poll
+	// backoff, so an idle tunnel emitted ~7 qps/transport and never let
+	// the radio/CPU sleep; 5s is still far inside NAT/middlebox UDP
+	// timeouts), generous idle timeout.
+	tunnel.KeepAlive = 5 * time.Second
 	tunnel.IdleTimeout = 60 * time.Second
 
 	attemptCtx, cancelAttempt := context.WithCancel(ctx)
@@ -609,10 +791,17 @@ func attempt(ctx context.Context, cfg config, c combo, socksAddr string, mtu int
 
 	connected := make(chan struct{})
 	var connectedOnce sync.Once
+	var latencyOnce sync.Once
 	tunnel.OnSessionEstablished = func() {
 		connectedOnce.Do(func() { close(connected) })
 		if onConnected != nil {
-			onConnected()
+			// Attempt->established latency, first establishment only:
+			// internal re-establishments have no drop callback to time
+			// from, so they report 0 (unknown) instead of a bogus
+			// since-attempt-start duration.
+			latency := time.Duration(0)
+			latencyOnce.Do(func() { latency = time.Since(attemptStart) })
+			onConnected(latency, tunnel)
 		}
 		if reportConnected {
 			report(cb, StateConnected,
@@ -631,7 +820,48 @@ func attempt(ctx context.Context, cfg config, c combo, socksAddr string, mtu int
 	})
 	defer timer.Stop()
 
+	// No-data watchdog: a local resolver can pass the handshake's
+	// small packets yet truncate/filter bulk downstream, leaving a
+	// "connected" session that carries nothing (and smux keepalives
+	// keep it alive indefinitely). When every transport shows
+	// truncation or queries-without-payload, tear this attempt down
+	// so sessionWorker retries at the next MTU level. At the lowest
+	// level there is nowhere to step down to: sessionWorker treats
+	// the same signal as a dead combo and rotates record type (or
+	// cools down) instead of leaving a connected-but-dead session
+	// pinned forever — the v0.8.4+ local-resolver regression, where
+	// the single striped session's favorite record type was filtered
+	// and no other record type was ever tried.
+	var stepDownReason atomic.Value // string
+	{
+		go func() {
+			select {
+			case <-connected:
+			case <-attemptCtx.Done():
+				return
+			}
+			wd := newNoDataWatchdog(time.Now())
+			ticker := time.NewTicker(time.Second)
+			defer ticker.Stop()
+			for {
+				select {
+				case <-attemptCtx.Done():
+					return
+				case now := <-ticker.C:
+					if reason := wd.observe(now, tunnel.TransportStats()); reason != "" {
+						stepDownReason.Store(reason)
+						cancelAttempt()
+						return
+					}
+				}
+			}
+		}()
+	}
+
 	err = tunnel.ListenAndServeContext(attemptCtx, socksAddr)
+	if reason, ok := stepDownReason.Load().(string); ok && reason != "" && ctx.Err() == nil {
+		return true, fmt.Errorf("%s MTU%d: %w (%s)", c, mtu, errMTUStepDown, reason)
+	}
 	wasConnected := false
 	select {
 	case <-connected:

@@ -91,6 +91,10 @@ type Resolver struct {
 	UDPSharedSocket bool          // use single shared socket instead of per-query
 	UDPTimeout      time.Duration // per-query response timeout (0 = DefaultUDPResponseTimeout)
 	UDPAcceptErrors bool          // pass through non-NOERROR responses (default: filter)
+
+	// EDNSSize overrides Tunnel.EDNSSize for this resolver when striped
+	// (0 = use Tunnel.EDNSSize). Per-transport MTU for Phase 1 striping.
+	EDNSSize int
 }
 
 // NewResolver creates a Resolver with the given type and address.
@@ -194,20 +198,37 @@ type Tunnel struct {
 	Resolver     Resolver
 	TunnelServer TunnelServer
 
+	// ExtraResolvers, when non-empty, enables Phase 1 KCP striping: one
+	// KCP+Noise+smux session striped across Resolver + ExtraResolvers,
+	// all sharing one ClientID and the TunnelServer record type. Only
+	// the resolver differs per transport; striping across record types
+	// is not supported (different QTYPEs reach different server
+	// instances). Empty = previous single-transport behavior, unchanged.
+	ExtraResolvers []Resolver
+
 	// Session configuration. Zero values use defaults.
-	IdleTimeout          time.Duration                 // default: 10s (2m with DnsttCompat)
-	KeepAlive            time.Duration                 // default: 2s (10s with DnsttCompat)
-	OpenStreamTimeout    time.Duration                 // default: 10s
-	MaxStreams           int                           // default: 0 (0 = unlimited)
-	ReconnectMinDelay    time.Duration                 // default: 1s
-	ReconnectMaxDelay    time.Duration                 // default: 30s
-	SessionCheckInterval time.Duration                 // default: 500ms
-	HandshakeTimeout     time.Duration                 // default: 15s
-	EDNSSize             int                           // advertised EDNS UDP size (0 = 4096); caps downstream response size
-	MaxMTU               int                           // cap on KCP MTU (0 = auto)
-	PacketQueueSize      int                           // default: QueueSize (512)
-	KCPWindowSize        int                           // default: PacketQueueSize/2
-	QueueOverflowMode    turbotunnel.QueueOverflowMode // default: drop
+	IdleTimeout          time.Duration // default: 10s (2m with DnsttCompat)
+	KeepAlive            time.Duration // default: 2s (10s with DnsttCompat)
+	OpenStreamTimeout    time.Duration // default: 10s
+	MaxStreams           int           // default: 0 (0 = unlimited)
+	ReconnectMinDelay    time.Duration // default: 1s
+	ReconnectMaxDelay    time.Duration // default: 30s
+	SessionCheckInterval time.Duration // default: 500ms
+	HandshakeTimeout     time.Duration // default: 15s
+	EDNSSize             int           // advertised EDNS UDP size (0 = 4096); caps downstream response size
+	MaxMTU               int           // cap on KCP MTU (0 = auto)
+	PacketQueueSize      int           // default: QueueSize (512)
+	KCPWindowSize        int           // default: PacketQueueSize/2
+	// KCPFastResend is the KCP fast-retransmit threshold (segments).
+	// 0 = legacy default 2. Higher values tolerate cross-resolver
+	// reordering with fewer spurious retransmissions.
+	KCPFastResend int
+	// SharedRPS caps TOTAL outgoing DNS queries/sec across all striped
+	// transports with one shared token bucket (0 = unlimited). Unlike
+	// TunnelServer.RPS (per-resolver), this bounds aggregate query
+	// rate, which is what a carrier per-source-IP cap sees.
+	SharedRPS         float64
+	QueueOverflowMode turbotunnel.QueueOverflowMode // default: drop
 
 	// OnSessionEstablished, if set, is called by ListenAndServe (and
 	// ListenAndServeContext) after each successful session creation,
@@ -222,10 +243,141 @@ type Tunnel struct {
 	forgedStats   *ForgedStats
 	resolverConn  net.PacketConn
 	dnsPacketConn *DNSPacketConn
-	kcpConn       *kcp.UDPSession
-	noiseChannel  io.ReadWriteCloser
-	smuxSession   *smux.Session
-	remoteAddr    net.Addr
+	// Striped transports (len > 1 only when ExtraResolvers set). mu
+	// guards mux/transports for TransportStats during reconnects.
+	transportMu  sync.Mutex
+	transports   []transportLayer
+	mux          *MuxPacketConn
+	kcpConn      *kcp.UDPSession
+	noiseChannel io.ReadWriteCloser
+	smuxSession  *smux.Session
+	remoteAddr   net.Addr
+}
+
+type transportLayer struct {
+	resolver     Resolver
+	resolverConn net.PacketConn
+	dnsConn      *DNSPacketConn
+	remoteAddr   net.Addr
+	forgedStats  *ForgedStats
+	createdAt    time.Time // when dnsConn was created (health grace)
+}
+
+// resolvers returns primary + extra resolvers.
+func (t *Tunnel) resolvers() []Resolver {
+	if len(t.ExtraResolvers) == 0 {
+		return []Resolver{t.Resolver}
+	}
+	return append([]Resolver{t.Resolver}, t.ExtraResolvers...)
+}
+
+// packetConn is the PacketConn KCP runs over: the mux when striped,
+// otherwise the single DNSPacketConn (unchanged legacy path).
+func (t *Tunnel) packetConn() net.PacketConn {
+	t.transportMu.Lock()
+	defer t.transportMu.Unlock()
+	if t.mux != nil {
+		return t.mux
+	}
+	return t.dnsPacketConn
+}
+
+func (t *Tunnel) kcpRemoteAddr() net.Addr {
+	t.transportMu.Lock()
+	defer t.transportMu.Unlock()
+	if t.mux != nil {
+		return turbotunnel.DummyAddr{}
+	}
+	return t.remoteAddr
+}
+
+// TransportStats returns per-transport striping stats, or nil when not
+// striped / not connected. Safe during reconnects.
+func (t *Tunnel) TransportStats() []TransportStat {
+	t.transportMu.Lock()
+	mux := t.mux
+	layers := t.transports
+	t.transportMu.Unlock()
+	if mux != nil {
+		return mux.Stats()
+	}
+	if len(layers) == 1 && layers[0].dnsConn != nil {
+		ds := layers[0].dnsConn.Stats()
+		// Lone transport: classify as if a sibling proved the server
+		// reachable — after the grace period, queries with zero
+		// downstream payload indict this resolver path (the local-
+		// resolver connect-but-no-traffic case), and the status
+		// string must say so instead of reporting healthy.
+		age := time.Since(layers[0].createdAt)
+		downPackets := uint64(0)
+		lastDownAge := time.Duration(-1)
+		if ds.RespPayloadBytes > 0 {
+			// Payload arrived at some point; without a per-packet
+			// timestamp here, do not let the stale branch fire —
+			// the mobile no-data watchdog tracks payload growth.
+			downPackets = 1
+			lastDownAge = 0
+		}
+		healthy, reason := classifyDNSHealth(ds, downPackets, true, age, lastDownAge)
+		return []TransportStat{{
+			Name: layers[0].resolver.ResolverAddr, Healthy: healthy, Reason: reason,
+			Queries: ds.Queries, PollQueries: ds.PollQueries,
+			Responses: ds.Responses, EmptyResponses: ds.EmptyResponses,
+			RespPayloadBytes:   ds.RespPayloadBytes,
+			TruncatedResponses: ds.TruncatedResponses,
+			ErrorResponses:     ds.ErrorResponses,
+			MaxResponseBytes:   ds.MaxResponseBytes,
+		}}
+	}
+	return nil
+}
+
+// transportErrors merges TransportErrors from all striped transports;
+// a single transport error does not kill a striped session (the mux
+// marks it unhealthy), so only report when every transport errored.
+// For the single-transport path it returns that transport's channel.
+func (t *Tunnel) transportErrors() <-chan error {
+	t.transportMu.Lock()
+	defer t.transportMu.Unlock()
+	if len(t.transports) <= 1 {
+		if t.dnsPacketConn != nil {
+			return t.dnsPacketConn.TransportErrors()
+		}
+		return nil
+	}
+	out := make(chan error, 1)
+	captured := t.transports
+	go func() {
+		errs := 0
+		// Poll: transportErr channels are not closed on teardown in all
+		// paths, so count distinct errored transports via stats instead.
+		seen := make(map[int]bool)
+		for {
+			time.Sleep(500 * time.Millisecond)
+			t.transportMu.Lock()
+			layers := t.transports
+			t.transportMu.Unlock()
+			if len(layers) == 0 || &layers[0] != &captured[0] {
+				return // torn down or replaced by reconnect
+			}
+			for i, l := range layers {
+				if seen[i] || l.dnsConn == nil {
+					continue
+				}
+				select {
+				case err := <-l.dnsConn.TransportErrors():
+					seen[i] = true
+					errs++
+					if errs >= len(layers) {
+						out <- err
+						return
+					}
+				default:
+				}
+			}
+		}
+	}()
+	return out
 }
 
 // NewTunnel creates a Tunnel with the given resolver and server configuration.
@@ -290,6 +442,13 @@ func (t *Tunnel) effectiveQueueOverflowMode() turbotunnel.QueueOverflowMode {
 	return turbotunnel.DefaultQueueOverflowMode
 }
 
+func (t *Tunnel) effectiveKCPFastResend() int {
+	if t.KCPFastResend > 0 {
+		return t.KCPFastResend
+	}
+	return 2
+}
+
 func (t *Tunnel) effectiveKCPWindowSize() int {
 	if t.KCPWindowSize > 0 {
 		return t.KCPWindowSize
@@ -301,24 +460,48 @@ func (t *Tunnel) effectiveKCPWindowSize() int {
 	return ws
 }
 
-// InitiateResolverConnection creates the underlying transport connection
-// based on the Resolver configuration.
+// InitiateResolverConnection creates the underlying transport connection(s)
+// based on the Resolver configuration. With ExtraResolvers, one transport
+// per resolver is created for striping.
 func (t *Tunnel) InitiateResolverConnection() error {
-	r := t.Resolver
+	resolvers := t.resolvers()
+	layers := make([]transportLayer, 0, len(resolvers))
+	for _, r := range resolvers {
+		layer, err := t.createResolverTransport(r)
+		if err != nil {
+			for _, l := range layers {
+				l.resolverConn.Close()
+			}
+			return err
+		}
+		layers = append(layers, layer)
+	}
+	t.transportMu.Lock()
+	t.transports = layers
+	t.resolverConn = layers[0].resolverConn
+	t.remoteAddr = layers[0].remoteAddr
+	t.forgedStats = layers[0].forgedStats
+	t.transportMu.Unlock()
+	return nil
+}
+
+func (t *Tunnel) createResolverTransport(r Resolver) (transportLayer, error) {
+	var layer transportLayer
+	layer.resolver = r
 	switch r.ResolverType {
 	case ResolverTypeUDP:
 		addr, err := net.ResolveUDPAddr("udp", r.ResolverAddr)
 		if err != nil {
-			return err
+			return transportLayer{}, err
 		}
-		t.remoteAddr = addr
+		layer.remoteAddr = addr
 		if r.UDPSharedSocket {
 			lc := net.ListenConfig{Control: r.DialerControl}
 			conn, err := lc.ListenPacket(context.Background(), "udp", ":0")
 			if err != nil {
-				return err
+				return transportLayer{}, err
 			}
-			t.resolverConn = conn
+			layer.resolverConn = conn
 		} else {
 			workers := r.UDPWorkers
 			if workers <= 0 {
@@ -330,26 +513,26 @@ func (t *Tunnel) InitiateResolverConnection() error {
 			}
 			conn, forgedStats, err := NewUDPPacketConn(addr, r.DialerControl, workers, timeout, !r.UDPAcceptErrors, t.effectivePacketQueueSize(), t.effectiveQueueOverflowMode())
 			if err != nil {
-				return err
+				return transportLayer{}, err
 			}
-			t.forgedStats = forgedStats
-			t.resolverConn = conn
+			layer.forgedStats = forgedStats
+			layer.resolverConn = conn
 		}
-		return nil
+		return layer, nil
 
 	case ResolverTypeTCP:
 		// Plain DNS over TCP (RFC 7766): same length-prefixed framing as
 		// DoT, without TLS. Reuse TLSPacketConn with a plain dialer.
-		t.remoteAddr = turbotunnel.DummyAddr{}
+		layer.remoteAddr = turbotunnel.DummyAddr{}
 		conn, err := NewTCPPacketConn(r.ResolverAddr, t.effectivePacketQueueSize(), t.effectiveQueueOverflowMode())
 		if err != nil {
-			return err
+			return transportLayer{}, err
 		}
-		t.resolverConn = conn
-		return nil
+		layer.resolverConn = conn
+		return layer, nil
 
 	case ResolverTypeDOH:
-		t.remoteAddr = turbotunnel.DummyAddr{}
+		layer.remoteAddr = turbotunnel.DummyAddr{}
 		var rt http.RoundTripper
 		if r.RoundTripper != nil {
 			rt = r.RoundTripper
@@ -360,13 +543,13 @@ func (t *Tunnel) InitiateResolverConnection() error {
 		}
 		conn, err := NewHTTPPacketConn(rt, r.ResolverAddr, 8, t.effectivePacketQueueSize(), t.effectiveQueueOverflowMode())
 		if err != nil {
-			return err
+			return transportLayer{}, err
 		}
-		t.resolverConn = conn
-		return nil
+		layer.resolverConn = conn
+		return layer, nil
 
 	case ResolverTypeDOT:
-		t.remoteAddr = turbotunnel.DummyAddr{}
+		layer.remoteAddr = turbotunnel.DummyAddr{}
 		var dialTLSContext func(ctx context.Context, network, addr string) (net.Conn, error)
 		if r.UTLSClientHelloID != nil {
 			id := r.UTLSClientHelloID
@@ -380,26 +563,59 @@ func (t *Tunnel) InitiateResolverConnection() error {
 		}
 		conn, err := NewTLSPacketConn(r.ResolverAddr, dialTLSContext, t.effectivePacketQueueSize(), t.effectiveQueueOverflowMode())
 		if err != nil {
-			return err
+			return transportLayer{}, err
 		}
-		t.resolverConn = conn
-		return nil
+		layer.resolverConn = conn
+		return layer, nil
 
 	default:
-		return fmt.Errorf("unsupported resolver type: %s", r.ResolverType)
+		return transportLayer{}, fmt.Errorf("unsupported resolver type: %s", r.ResolverType)
 	}
 }
 
-// InitiateDNSPacketConn wraps the resolver connection with DNS encoding.
+// InitiateDNSPacketConn wraps the resolver connection(s) with DNS
+// encoding. Striped transports share ONE ClientID and record type.
 func (t *Tunnel) InitiateDNSPacketConn(domain dns.Name) error {
-	var rateLimiter *RateLimiter
-	if t.TunnelServer.RPS > 0 {
-		rateLimiter = NewRateLimiter(t.TunnelServer.RPS)
-	}
 	maxQnameLen := t.TunnelServer.effectiveMaxQnameLen()
 	rrType := t.TunnelServer.effectiveRRType()
-	t.dnsPacketConn = NewDNSPacketConn(t.resolverConn, t.remoteAddr, domain, rateLimiter, maxQnameLen, t.TunnelServer.MaxNumLabels, t.wireConfig, t.forgedStats, rrType, t.effectivePacketQueueSize(), t.effectiveQueueOverflowMode())
-	t.dnsPacketConn.ednsSize = t.EDNSSize
+	clientID := turbotunnel.NewClientID(t.wireConfig.ClientIDSize)
+	t.transportMu.Lock()
+	defer t.transportMu.Unlock()
+	if len(t.transports) == 0 {
+		// Legacy direct call without InitiateResolverConnection.
+		t.transports = []transportLayer{{resolver: t.Resolver, resolverConn: t.resolverConn, remoteAddr: t.remoteAddr, forgedStats: t.forgedStats}}
+	}
+	var sharedLimiter *RateLimiter
+	if t.SharedRPS > 0 {
+		sharedLimiter = NewRateLimiter(t.SharedRPS)
+	}
+	var subs []StripeTransport
+	for i := range t.transports {
+		layer := &t.transports[i]
+		// Per-resolver pacing: each striped transport gets its own
+		// limiter at TunnelServer.RPS, so total query rate scales with
+		// resolver count but no single resolver is flooded.
+		rateLimiter := sharedLimiter
+		if rateLimiter == nil && t.TunnelServer.RPS > 0 {
+			rateLimiter = NewRateLimiter(t.TunnelServer.RPS)
+		}
+		layer.createdAt = time.Now()
+		layer.dnsConn = NewDNSPacketConnWithClientID(layer.resolverConn, layer.remoteAddr, domain, rateLimiter, maxQnameLen, t.TunnelServer.MaxNumLabels, t.wireConfig, layer.forgedStats, rrType, t.effectivePacketQueueSize(), t.effectiveQueueOverflowMode(), clientID)
+		edns := t.EDNSSize
+		if layer.resolver.EDNSSize > 0 {
+			edns = layer.resolver.EDNSSize
+		}
+		layer.dnsConn.SetEDNSSize(edns)
+		subs = append(subs, StripeTransport{Name: layer.resolver.ResolverAddr, Conn: layer.dnsConn, Addr: layer.remoteAddr})
+	}
+	t.dnsPacketConn = t.transports[0].dnsConn
+	if len(subs) > 1 {
+		mux, err := NewMuxPacketConn(subs, t.effectivePacketQueueSize(), t.effectiveQueueOverflowMode())
+		if err != nil {
+			return err
+		}
+		t.mux = mux
+	}
 	return nil
 }
 
@@ -417,13 +633,13 @@ func (t *Tunnel) InitiateKCPConn(mtu int) error {
 	t.TunnelServer.MTU = mtu
 	log.Infof("effective MTU %d", mtu)
 
-	conn, err := kcp.NewConn2(t.remoteAddr, nil, 0, 0, t.dnsPacketConn)
+	conn, err := kcp.NewConn2(t.kcpRemoteAddr(), nil, 0, 0, t.packetConn())
 	if err != nil {
 		return fmt.Errorf("opening KCP conn: %v", err)
 	}
 	log.Infof("session %08x ready", conn.GetConv())
 	conn.SetStreamMode(true)
-	conn.SetNoDelay(1, 10, 2, 1)
+	conn.SetNoDelay(1, 10, t.effectiveKCPFastResend(), 1)
 	conn.SetWindowSize(t.effectiveKCPWindowSize(), t.effectiveKCPWindowSize())
 	if rc := conn.SetMtu(mtu); !rc {
 		conn.Close()
@@ -618,15 +834,25 @@ func (t *Tunnel) Close() error {
 // closeTransportLayers tears down the DNS and resolver transport layers.
 // Safe to call multiple times.
 func (t *Tunnel) closeTransportLayers() {
-	if t.dnsPacketConn != nil {
-		t.dnsPacketConn.Close()
-		t.dnsPacketConn = nil
-	}
-	if t.resolverConn != nil {
-		t.resolverConn.Close()
-		t.resolverConn = nil
-	}
+	t.transportMu.Lock()
+	mux := t.mux
+	layers := t.transports
+	t.mux = nil
+	t.transports = nil
+	t.dnsPacketConn = nil
+	t.resolverConn = nil
 	t.forgedStats = nil
+	t.transportMu.Unlock()
+	if mux != nil {
+		mux.Close() // closes sub DNSPacketConns + merge goroutines
+	} else if len(layers) > 0 && layers[0].dnsConn != nil {
+		layers[0].dnsConn.Close()
+	}
+	for _, l := range layers {
+		if l.resolverConn != nil {
+			l.resolverConn.Close()
+		}
+	}
 }
 
 // resetTransportLayers tears down existing transport layers and creates fresh
@@ -733,7 +959,7 @@ func (t *Tunnel) ListenAndServeContext(ctx context.Context, listenAddr string) e
 				}
 				continue
 			}
-			transportErrCh = t.dnsPacketConn.TransportErrors()
+			transportErrCh = t.transportErrors()
 			break
 		}
 
@@ -847,13 +1073,13 @@ func (t *Tunnel) ListenAndServeContext(ctx context.Context, listenAddr string) e
 
 // createSession creates a KCP+Noise+smux session (used by ListenAndServe).
 func (t *Tunnel) createSession(ctx context.Context, mtu int) (*kcp.UDPSession, *smux.Session, error) {
-	conn, err := kcp.NewConn2(t.remoteAddr, nil, 0, 0, t.dnsPacketConn)
+	conn, err := kcp.NewConn2(t.kcpRemoteAddr(), nil, 0, 0, t.packetConn())
 	if err != nil {
 		return nil, nil, fmt.Errorf("opening KCP conn: %v", err)
 	}
 	log.Infof("session %08x ready", conn.GetConv())
 	conn.SetStreamMode(true)
-	conn.SetNoDelay(1, 10, 2, 1)
+	conn.SetNoDelay(1, 10, t.effectiveKCPFastResend(), 1)
 	conn.SetWindowSize(t.effectiveKCPWindowSize(), t.effectiveKCPWindowSize())
 	if rc := conn.SetMtu(mtu); !rc {
 		conn.Close()

@@ -3,8 +3,8 @@ package client
 import (
 	"bytes"
 	"fmt"
-	"io"
 	log "github.com/sirupsen/logrus"
+	"io"
 	"net/http"
 	"strconv"
 	"sync"

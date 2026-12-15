@@ -481,10 +481,23 @@ func run(ctx context.Context, cfg config, cb Callback, done chan struct{}, gen i
 		close(done)
 	}()
 
+	// Interleave the matrix diagonally so every resolver and every record
+	// type gets a pipe before any is repeated: with 5 resolvers x several
+	// records, each resolver runs at its own adaptive MTU in parallel.
 	var combos []combo
-	for _, rt := range cfg.recordTypes {
-		for _, r := range cfg.resolvers {
-			combos = append(combos, combo{recordType: rt, resolver: r})
+	seen := make(map[combo]bool)
+	for i := 0; i < len(cfg.recordTypes)+len(cfg.resolvers); i++ {
+		for ri, rt := range cfg.recordTypes {
+			for si, r := range cfg.resolvers {
+				if ri+si != i {
+					continue
+				}
+				c := combo{recordType: rt, resolver: r}
+				if !seen[c] {
+					seen[c] = true
+					combos = append(combos, c)
+				}
+			}
 		}
 	}
 	if len(combos) > maxSessions {
@@ -493,7 +506,7 @@ func run(ctx context.Context, cfg config, cb Callback, done chan struct{}, gen i
 
 	var reportedMu sync.Mutex
 	everConnected := false
-	pool := newSessionPool(func(list []combo) {
+	pool := newSessionPool(func(list []sessionInfo) {
 		reportedMu.Lock()
 		defer reportedMu.Unlock()
 		if len(list) == 0 {
@@ -504,13 +517,13 @@ func run(ctx context.Context, cfg config, cb Callback, done chan struct{}, gen i
 		}
 		everConnected = true
 		names := make([]string, len(list))
-		for i, c := range list {
-			names[i] = c.String()
+		for i, info := range list {
+			names[i] = fmt.Sprintf("%s MTU%d", info.combo.String(), info.mtu)
 		}
 		report(cb, StateConnected,
 			fmt.Sprintf("Connected · %s · %d session(s): %s",
 				strings.ToUpper(cfg.transport), len(list), strings.Join(names, ", ")),
-			list[0].recordType)
+			list[0].combo.recordType)
 	})
 
 	bal, err := startBalancer(cfg.socksAddr, pool)
@@ -574,6 +587,10 @@ func attempt(ctx context.Context, cfg config, c combo, socksAddr string, mtu int
 		return false, err
 	}
 	tunnel.HandshakeTimeout = cfg.connectTimeout
+	// Throughput tuning: bigger windows/queues so downstream is not
+	// window-limited on high-RTT resolver paths.
+	tunnel.PacketQueueSize = 2048
+	tunnel.KCPWindowSize = 1024
 	if mtu > 0 {
 		// Cap downstream DNS response size (EDNS) and KCP packet size so
 		// restrictive resolvers (512/1000/1400 limits) still pass traffic.

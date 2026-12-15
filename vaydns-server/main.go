@@ -346,12 +346,9 @@ func acceptSessions(ln *kcp.Listener, privkey []byte, mtu int, upstream string, 
 		conn.SetStreamMode(true)
 		// Disable the dynamic congestion window (limit only by the
 		// maximum of local and remote static windows).
-		conn.SetNoDelay(
-			0, // default nodelay
-			0, // default interval
-			0, // default resend
-			1, // nc=1 => congestion window off
-		)
+		// Fast mode: 10ms KCP tick instead of the 100ms default, which
+		// was adding tens of ms of ping on every packet.
+		conn.SetNoDelay(1, 10, 2, 1)
 		conn.SetWindowSize(kcpWindowSize, kcpWindowSize)
 		sessionMTU := mtu
 		if cid, ok := conn.RemoteAddr().(turbotunnel.ClientID); ok {

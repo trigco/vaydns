@@ -29,20 +29,26 @@ import (
 
 const maxSessions = 4
 
+type sessionInfo struct {
+	combo combo
+	addr  string
+	mtu   int // working MTU level for this pipe (512/1000/1232/1400)
+}
+
 type sessionPool struct {
 	mu       sync.Mutex
-	sessions map[combo]string // combo -> local SOCKS addr
+	sessions map[combo]sessionInfo
 	counter  atomic.Uint64
-	onChange func([]combo)
+	onChange func([]sessionInfo)
 }
 
-func newSessionPool(onChange func([]combo)) *sessionPool {
-	return &sessionPool{sessions: make(map[combo]string), onChange: onChange}
+func newSessionPool(onChange func([]sessionInfo)) *sessionPool {
+	return &sessionPool{sessions: make(map[combo]sessionInfo), onChange: onChange}
 }
 
-func (p *sessionPool) add(c combo, addr string) {
+func (p *sessionPool) add(c combo, addr string, mtu int) {
 	p.mu.Lock()
-	p.sessions[c] = addr
+	p.sessions[c] = sessionInfo{combo: c, addr: addr, mtu: mtu}
 	list := p.listLocked()
 	p.mu.Unlock()
 	if p.onChange != nil {
@@ -64,13 +70,19 @@ func (p *sessionPool) remove(c combo) {
 	}
 }
 
-func (p *sessionPool) listLocked() []combo {
-	list := make([]combo, 0, len(p.sessions))
-	for c := range p.sessions {
-		list = append(list, c)
+func (p *sessionPool) listLocked() []sessionInfo {
+	list := make([]sessionInfo, 0, len(p.sessions))
+	for _, info := range p.sessions {
+		list = append(list, info)
 	}
-	sort.Slice(list, func(i, j int) bool { return list[i].String() < list[j].String() })
+	sort.Slice(list, func(i, j int) bool { return list[i].combo.String() < list[j].combo.String() })
 	return list
+}
+
+func (p *sessionPool) all() []sessionInfo {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.listLocked()
 }
 
 func (p *sessionPool) size() int {
@@ -87,8 +99,8 @@ func (p *sessionPool) pick() (string, bool) {
 		return "", false
 	}
 	addrs := make([]string, 0, len(p.sessions))
-	for _, a := range p.sessions {
-		addrs = append(addrs, a)
+	for _, info := range p.sessions {
+		addrs = append(addrs, info.addr)
 	}
 	sort.Strings(addrs)
 	n := p.counter.Add(1)
@@ -129,7 +141,7 @@ func sessionWorker(ctx context.Context, cfg config, c combo, pool *sessionPool) 
 		}
 		addr := net.JoinHostPort("127.0.0.1", strconv.Itoa(port))
 		connected, _ := attempt(ctx, cfg, c, addr, mtu, nil, false, func() {
-			pool.add(c, addr)
+			pool.add(c, addr, mtu)
 		})
 		pool.remove(c)
 		if ctx.Err() != nil {
@@ -407,12 +419,30 @@ func (b *balancer) handleUDPPacket(udp *net.UDPConn, clientAddr *net.UDPAddr, pk
 		return
 	}
 	dst := host
-	if net.ParseIP(dst) == nil {
+	ip := net.ParseIP(dst)
+	if ip == nil {
 		dst = "8.8.8.8"
+		ip = net.ParseIP(dst)
 	}
-	raw := []byte{0x01}
-	raw = append(raw, net.ParseIP(dst).To4()...)
+	var raw []byte
+	if ip4 := ip.To4(); ip4 != nil {
+		raw = []byte{0x01}
+		raw = append(raw, ip4...)
+	} else {
+		raw = []byte{0x04}
+		raw = append(raw, ip.To16()...)
+	}
 	raw = append(raw, 0, 53)
+
+	// DNS cache: webpage loads repeat the same lookups; answering from
+	// cache avoids a full tunnel round trip per query. Key = question
+	// section (name+type+class), TTL 60s, transaction ID rewritten.
+	if cached := dnsCacheGet(query); cached != nil {
+		out := append([]byte(nil), pkt[:headerLen]...)
+		out = append(out, cached...)
+		udp.WriteToUDP(out, clientAddr)
+		return
+	}
 	upstream, err := b.dialViaSession(raw)
 	if err != nil {
 		return
@@ -431,7 +461,64 @@ func (b *balancer) handleUDPPacket(udp *net.UDPConn, clientAddr *net.UDPAddr, pk
 	if _, err := io.ReadFull(upstream, resp); err != nil {
 		return
 	}
+	dnsCachePut(query, resp)
 	out := append([]byte(nil), pkt[:headerLen]...)
 	out = append(out, resp...)
 	udp.WriteToUDP(out, clientAddr)
+}
+
+// --- small DNS response cache ---
+
+type dnsCacheEntry struct {
+	resp    []byte
+	expires time.Time
+}
+
+var (
+	dnsCacheMu sync.Mutex
+	dnsCache   = make(map[string]dnsCacheEntry)
+)
+
+func dnsQuestionKey(msg []byte) (string, bool) {
+	if len(msg) < 12 {
+		return "", false
+	}
+	// Question section starts at 12, ends after QTYPE+QCLASS.
+	i := 12
+	for i < len(msg) && msg[i] != 0 {
+		i += int(msg[i]) + 1
+	}
+	if i+5 > len(msg) {
+		return "", false
+	}
+	return string(msg[12 : i+5]), true
+}
+
+func dnsCacheGet(query []byte) []byte {
+	key, ok := dnsQuestionKey(query)
+	if !ok {
+		return nil
+	}
+	dnsCacheMu.Lock()
+	defer dnsCacheMu.Unlock()
+	entry, ok := dnsCache[key]
+	if !ok || time.Now().After(entry.expires) {
+		return nil
+	}
+	resp := append([]byte(nil), entry.resp...)
+	copy(resp[0:2], query[0:2]) // transaction ID
+	return resp
+}
+
+func dnsCachePut(query, resp []byte) {
+	key, ok := dnsQuestionKey(query)
+	if !ok || len(resp) < 12 {
+		return
+	}
+	dnsCacheMu.Lock()
+	if len(dnsCache) > 2048 {
+		dnsCache = make(map[string]dnsCacheEntry)
+	}
+	dnsCache[key] = dnsCacheEntry{resp: append([]byte(nil), resp...), expires: time.Now().Add(60 * time.Second)}
+	dnsCacheMu.Unlock()
 }

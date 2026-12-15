@@ -423,7 +423,7 @@ func (t *Tunnel) InitiateKCPConn(mtu int) error {
 	}
 	log.Infof("session %08x ready", conn.GetConv())
 	conn.SetStreamMode(true)
-	conn.SetNoDelay(0, 0, 0, 1)
+	conn.SetNoDelay(1, 10, 2, 1)
 	conn.SetWindowSize(t.effectiveKCPWindowSize(), t.effectiveKCPWindowSize())
 	if rc := conn.SetMtu(mtu); !rc {
 		conn.Close()
@@ -853,7 +853,7 @@ func (t *Tunnel) createSession(ctx context.Context, mtu int) (*kcp.UDPSession, *
 	}
 	log.Infof("session %08x ready", conn.GetConv())
 	conn.SetStreamMode(true)
-	conn.SetNoDelay(0, 0, 0, 1)
+	conn.SetNoDelay(1, 10, 2, 1)
 	conn.SetWindowSize(t.effectiveKCPWindowSize(), t.effectiveKCPWindowSize())
 	if rc := conn.SetMtu(mtu); !rc {
 		conn.Close()

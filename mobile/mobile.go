@@ -137,6 +137,7 @@ type config struct {
 	sharedRps      float64 // total query pacing across transports, 0 = default when striped
 	socksAddr      string
 	connectTimeout time.Duration
+	smartTransport bool
 }
 
 // rawConfig mirrors the JSON accepted by Start. Unknown fields are ignored
@@ -152,8 +153,9 @@ type rawConfig struct {
 	ConnectTimeoutSeconds float64  `json:"connectTimeoutSeconds"`
 	MTU                   int      `json:"mtu"`
 	BufferSizeKB          int      `json:"bufferSizeKB"`
-	RPS                   float64  `json:"rps"`       // per-resolver DNS query pacing
-	SharedRPS             float64  `json:"sharedRps"` // total DNS query pacing across striped transports
+	RPS                   float64  `json:"rps"`            // per-resolver DNS query pacing
+	SharedRPS             float64  `json:"sharedRps"`      // total DNS query pacing across striped transports
+	SmartTransport        bool     `json:"smartTransport"` // experimental, default off
 }
 
 // parseConfig validates and normalizes the JSON config. It performs no
@@ -278,6 +280,7 @@ func parseConfig(configJSON string) (config, error) {
 		return config{}, errors.New("sharedRps must be -1 (disabled), 0 (default) or positive")
 	}
 	cfg.sharedRps = raw.SharedRPS
+	cfg.smartTransport = raw.SmartTransport
 
 	return cfg, nil
 }
@@ -636,6 +639,20 @@ func run(ctx context.Context, cfg config, cb Callback, done chan struct{}, gen i
 		mu.Unlock()
 		close(done)
 	}()
+
+	if cfg.smartTransport && cfg.transport == "udp" {
+		if err := runSmart(ctx, cfg, cb); err == nil {
+			finalState = StateDisconnected
+			report(cb, StateDisconnected, "Stopped", "")
+			return
+		} else if ctx.Err() != nil {
+			finalState = StateDisconnected
+			return
+		} else {
+			report(cb, StateConnecting,
+				fmt.Sprintf("Smart transport failed (%v), falling back to legacy…", err), "")
+		}
+	}
 
 	combos := selectSessions(cfg.recordTypes, cfg.resolvers)
 

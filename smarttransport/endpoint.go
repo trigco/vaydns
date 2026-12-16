@@ -1,0 +1,214 @@
+package smarttransport
+
+import (
+	"errors"
+	"io"
+	"net"
+	"sync"
+	"time"
+)
+
+// Endpoint is one side of a smart-transport session: stream mux over
+// Sender/Receiver with retransmission. Stream payload protocol: the
+// first payload on a stream is the SOCKS5 request bytes (client ->
+// server) / SOCKS5 reply (server -> client); after that, raw TCP
+// bytes. This reuses the existing SOCKS exit (microsocks) unchanged.
+type Endpoint struct {
+	codec  *Codec
+	sender *Sender
+	recv   *Receiver
+
+	mu      sync.Mutex
+	streams map[uint8]*Stream
+	nextID  uint8
+	// OnNewStream (server side) is called for a stream opened by peer.
+	OnNewStream func(*Stream)
+	closed      bool
+}
+
+func NewEndpoint(key []byte, serverSide bool, qps float64) (*Endpoint, error) {
+	codec, err := NewCodec(key, serverSide)
+	if err != nil {
+		return nil, err
+	}
+	recv := NewReceiver()
+	fecGroup := 0
+	if serverSide {
+		fecGroup = DefaultGroupSize // downstream FEC only
+	}
+	var pacer *Pacer
+	if qps > 0 {
+		pacer = NewPacer(qps)
+	}
+	return &Endpoint{
+		codec: codec, recv: recv,
+		sender:  NewSender(codec, pacer, fecGroup, recv),
+		streams: map[uint8]*Stream{}, nextID: 1,
+	}, nil
+}
+
+// HandleWire authenticates one inbound frame, prunes retransmission
+// state from its piggyback ACK, delivers in-order payloads to streams.
+func (e *Endpoint) HandleWire(wire []byte) error {
+	f, err := e.codec.Open(wire)
+	if err != nil {
+		return err
+	}
+	e.sender.OnAck(f.Ack, f.Sack)
+	for _, d := range e.recv.Accept(f) {
+		e.deliver(d)
+	}
+	return nil
+}
+
+func (e *Endpoint) deliver(d Frame) {
+	e.mu.Lock()
+	st, ok := e.streams[d.StreamID]
+	if !ok {
+		st = newStream(e, d.StreamID)
+		e.streams[d.StreamID] = st
+		cb := e.OnNewStream
+		e.mu.Unlock()
+		if cb != nil {
+			go cb(st)
+		}
+	} else {
+		e.mu.Unlock()
+	}
+	st.inbound(d.Payload, d.Flags&FlagFin != 0 || len(d.Payload) == 0)
+}
+
+// OpenStream allocates a client stream ID (1..255, wraps skipping in-use).
+func (e *Endpoint) OpenStream() (*Stream, error) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	for i := 0; i < 255; i++ {
+		id := e.nextID
+		e.nextID++
+		if e.nextID == 0 {
+			e.nextID = 1
+		}
+		if _, used := e.streams[id]; !used {
+			st := newStream(e, id)
+			e.streams[id] = st
+			return st, nil
+		}
+	}
+	return nil, errors.New("smarttransport: no free stream")
+}
+
+func (e *Endpoint) removeStream(id uint8) {
+	e.mu.Lock()
+	delete(e.streams, id)
+	e.mu.Unlock()
+}
+
+// NextOutbound returns the next sealed frame (data/parity/retransmit),
+// queueing RTO retransmits first. Nil when pacing/idle.
+func (e *Endpoint) NextOutbound() []byte {
+	e.sender.QueueRetransmits(time.Now())
+	return e.sender.Next()
+}
+
+// PollFrame is an ACK-only query; send only when downstream expected.
+func (e *Endpoint) PollFrame() []byte { return e.sender.PollFrame() }
+
+func (e *Endpoint) Queued() int  { return e.sender.Queued() }
+func (e *Endpoint) Unacked() int { return e.sender.Unacked() }
+
+// Stream is a reliable ordered byte stream (net.Conn-like subset).
+type Stream struct {
+	ep *Endpoint
+	ID uint8
+
+	mu     sync.Mutex
+	cond   *sync.Cond
+	buf    []byte
+	fin    bool
+	closed bool
+	prio   Priority
+}
+
+func newStream(ep *Endpoint, id uint8) *Stream {
+	s := &Stream{ep: ep, ID: id, prio: PriorityNormal}
+	s.cond = sync.NewCond(&s.mu)
+	return s
+}
+
+func (s *Stream) SetPriority(p Priority) { s.prio = p }
+
+func (s *Stream) inbound(p []byte, fin bool) {
+	s.mu.Lock()
+	s.buf = append(s.buf, p...)
+	if fin {
+		s.fin = true
+	}
+	s.cond.Broadcast()
+	s.mu.Unlock()
+}
+
+func (s *Stream) Read(p []byte) (int, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for len(s.buf) == 0 {
+		if s.fin || s.closed {
+			return 0, io.EOF
+		}
+		s.cond.Wait()
+	}
+	n := copy(p, s.buf)
+	s.buf = s.buf[n:]
+	return n, nil
+}
+
+// Write chunks into upstream-sized payloads (caller sets chunk via
+// WriteChunked; default 100B fits one query after overhead).
+func (s *Stream) Write(p []byte) (int, error) { return s.WriteChunked(p, 100) }
+
+func (s *Stream) WriteChunked(p []byte, chunk int) (int, error) {
+	if chunk <= 0 {
+		chunk = 100
+	}
+	total := len(p)
+	for len(p) > 0 {
+		n := chunk
+		if n > len(p) {
+			n = len(p)
+		}
+		s.ep.sender.Queue(s.ID, s.prio, p[:n])
+		p = p[n:]
+	}
+	return total, nil
+}
+
+func (s *Stream) Close() error {
+	s.mu.Lock()
+	if s.closed {
+		s.mu.Unlock()
+		return nil
+	}
+	s.closed = true
+	s.cond.Broadcast()
+	s.mu.Unlock()
+	s.ep.sender.Queue(s.ID, PriorityHigh, nil)
+	s.ep.removeStream(s.ID)
+	return nil
+}
+
+var _ net.Conn = (*streamConn)(nil)
+
+type streamConn struct{ *Stream }
+
+func (c streamConn) LocalAddr() net.Addr                { return dummyAddr{} }
+func (c streamConn) RemoteAddr() net.Addr               { return dummyAddr{} }
+func (c streamConn) SetDeadline(t time.Time) error      { return nil }
+func (c streamConn) SetReadDeadline(t time.Time) error  { return nil }
+func (c streamConn) SetWriteDeadline(t time.Time) error { return nil }
+
+type dummyAddr struct{}
+
+func (dummyAddr) Network() string { return "smarttransport" }
+func (dummyAddr) String() string  { return "smarttransport" }
+
+// Conn wraps the stream as net.Conn for io.Copy with TCP/SOCKS exits.
+func (s *Stream) Conn() net.Conn { return streamConn{s} }

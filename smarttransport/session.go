@@ -68,14 +68,26 @@ type Sender struct {
 	codec   *Codec
 	pacer   *Pacer
 	seq     uint32
+	pollSeq uint32
 	queues  [3][]queued
 	fec     *fecEncoder // nil = no FEC (upstream)
 	recv    *Receiver   // for piggyback ACK state
 	pending [][]byte    // sealed parity waiting for pacing budget
+	unacked map[uint32]unackedFrame
+	resendQ [][]byte
 }
 
+type unackedFrame struct {
+	wire   []byte
+	sentAt time.Time
+	tries  int
+}
+
+// RetransmitAfter is the RTO for frames FEC could not recover.
+const RetransmitAfter = 1200 * time.Millisecond
+
 func NewSender(codec *Codec, pacer *Pacer, fecGroup int, recv *Receiver) *Sender {
-	s := &Sender{codec: codec, pacer: pacer, recv: recv}
+	s := &Sender{codec: codec, pacer: pacer, recv: recv, unacked: map[uint32]unackedFrame{}}
 	if fecGroup > 0 {
 		s.fec = newFECEncoder(fecGroup)
 	}
@@ -95,6 +107,14 @@ func (s *Sender) Queue(stream uint8, prio Priority, payload []byte) {
 func (s *Sender) Next() []byte {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if len(s.resendQ) > 0 {
+		if s.pacer != nil && !s.pacer.Allow() {
+			return nil
+		}
+		out := s.resendQ[0]
+		s.resendQ = s.resendQ[1:]
+		return out
+	}
 	if len(s.pending) > 0 {
 		if s.pacer != nil && !s.pacer.Allow() {
 			return nil
@@ -132,7 +152,67 @@ func (s *Sender) Next() []byte {
 			s.pending = append(s.pending, s.codec.Seal(*parity))
 		}
 	}
-	return s.codec.Seal(f)
+	wire := s.codec.Seal(f)
+	s.unacked[f.Seq] = unackedFrame{wire: wire, sentAt: time.Now()}
+	return wire
+}
+
+// OnAck prunes retransmission state from a peer frame's piggyback
+// ACK+SACK. Ack is low-16 cumulative; resolve against unacked seqs.
+func (s *Sender) OnAck(ack uint16, sack uint8) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if ack == 0xFFFF && len(s.unacked) > 0 {
+		// sentinel or real 0xFFFF; only prune if a seq wraps there
+	}
+	for seq := range s.unacked {
+		// cumulative: seq <= ack in low-16 space, within window
+		diff := int32(uint16(seq) - ack)
+		if diff <= 0 && diff > -32768 {
+			delete(s.unacked, seq)
+			continue
+		}
+		// SACK bit i-1 => seq == ack+1+i received
+		for i := uint32(1); i <= 8; i++ {
+			if sack&(1<<(i-1)) != 0 && uint16(seq) == ack+uint16(1+i) {
+				delete(s.unacked, seq)
+			}
+		}
+	}
+}
+
+// QueueRetransmits moves RTO-expired unacked frames to the resend
+// queue (identical wire bytes; receiver dedups). Returns count.
+func (s *Sender) QueueRetransmits(now time.Time) int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	n := 0
+	for seq, u := range s.unacked {
+		if now.Sub(u.sentAt) >= RetransmitAfter {
+			s.resendQ = append(s.resendQ, u.wire)
+			u.sentAt = now
+			u.tries++
+			s.unacked[seq] = u
+			n++
+		}
+	}
+	return n
+}
+
+func (s *Sender) Unacked() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return len(s.unacked)
+}
+
+func (s *Sender) Queued() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	n := len(s.pending) + len(s.resendQ)
+	for _, q := range s.queues {
+		n += len(q)
+	}
+	return n
 }
 
 var slotCounter int
@@ -158,8 +238,8 @@ func (s *Sender) popLocked() *queued {
 func (s *Sender) PollFrame() []byte {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	f := Frame{Type: TypePoll, Seq: s.seq}
-	s.seq++
+	s.pollSeq++
+	f := Frame{Type: TypePoll, Seq: 0x800000 | (s.pollSeq & 0x7FFFFF)}
 	if s.recv != nil {
 		f.Ack, f.Sack = s.recv.AckState()
 	}
@@ -184,12 +264,30 @@ func (r *Receiver) Accept(f Frame) []Frame {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if f.Type == TypeParity {
+		paritySeq := f.Seq
 		if seq, payload, err := fecRecover(f.Payload, r.seen); err == nil {
 			stream := fecRecoverStream(f.Payload, seq)
-			f = Frame{Type: TypeData, StreamID: stream, Seq: seq, Payload: payload}
-		} else {
-			return nil
+			r.buffered[seq] = Frame{Type: TypeData, StreamID: stream, Seq: seq, Payload: payload}
+			r.seen[seq] = payload
 		}
+		// Parity consumes a seq; mark it skippable so ordering
+		// does not stall waiting for it as data.
+		if paritySeq >= r.next {
+			r.buffered[paritySeq] = Frame{Type: TypeParity, Seq: paritySeq}
+		}
+		var out []Frame
+		for {
+			next, ok := r.buffered[r.next]
+			if !ok {
+				break
+			}
+			delete(r.buffered, r.next)
+			if next.Type == TypeData {
+				out = append(out, next)
+			}
+			r.next++
+		}
+		return out
 	}
 	if f.Type != TypeData || f.Seq < r.next {
 		return nil // poll/duplicate
@@ -206,7 +304,9 @@ func (r *Receiver) Accept(f Frame) []Frame {
 			break
 		}
 		delete(r.buffered, r.next)
-		out = append(out, next)
+		if next.Type == TypeData {
+			out = append(out, next)
+		}
 		r.next++
 	}
 	// Bound FEC memory: keep only the last 64 payloads.

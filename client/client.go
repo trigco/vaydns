@@ -261,6 +261,7 @@ type transportLayer struct {
 	remoteAddr   net.Addr
 	forgedStats  *ForgedStats
 	createdAt    time.Time // when dnsConn was created (health grace)
+	rate         *byteRateSampler
 }
 
 // resolvers returns primary + extra resolvers.
@@ -319,8 +320,13 @@ func (t *Tunnel) TransportStats() []TransportStat {
 			lastDownAge = 0
 		}
 		healthy, reason := classifyDNSHealth(ds, downPackets, true, age, lastDownAge)
+		downBps := 0.0
+		if layers[0].rate != nil {
+			downBps = layers[0].rate.observe(ds.RespPayloadBytes, time.Now())
+		}
 		return []TransportStat{{
 			Name: layers[0].resolver.ResolverAddr, Healthy: healthy, Reason: reason,
+			DownBps: downBps, DownBytes: ds.RespPayloadBytes,
 			Queries: ds.Queries, PollQueries: ds.PollQueries,
 			Responses: ds.Responses, EmptyResponses: ds.EmptyResponses,
 			RespPayloadBytes:   ds.RespPayloadBytes,
@@ -600,6 +606,7 @@ func (t *Tunnel) InitiateDNSPacketConn(domain dns.Name) error {
 			rateLimiter = NewRateLimiter(t.TunnelServer.RPS)
 		}
 		layer.createdAt = time.Now()
+		layer.rate = &byteRateSampler{}
 		layer.dnsConn = NewDNSPacketConnWithClientID(layer.resolverConn, layer.remoteAddr, domain, rateLimiter, maxQnameLen, t.TunnelServer.MaxNumLabels, t.wireConfig, layer.forgedStats, rrType, t.effectivePacketQueueSize(), t.effectiveQueueOverflowMode(), clientID)
 		edns := t.EDNSSize
 		if layer.resolver.EDNSSize > 0 {

@@ -134,7 +134,7 @@ type stripeSub struct {
 }
 
 const (
-	stripeTau          = 5 * time.Second
+	stripeTau          = 2 * time.Second
 	stripeUnhealthyFor = 10 * time.Second
 	// A transport with no downstream packet for this long while siblings
 	// are receiving is treated as slow/dead and mostly skipped (but still
@@ -268,6 +268,19 @@ func (s *stripeSub) stat(now time.Time, anyDown bool) TransportStat {
 	bps := s.ewmaBps
 	if bps > 0 && !s.lastDown.IsZero() {
 		bps *= math.Exp(-float64(now.Sub(s.lastDown)) / float64(stripeTau))
+	}
+	// Include bytes arrived since the last EWMA sample: with a
+	// 100ms sampling gate and bursty DNS responses the EWMA alone
+	// lagged seconds behind reality and rows showed ~0-1KB/s while
+	// the session total moved 10x that.
+	if !s.lastSample.IsZero() {
+		if pending := s.downBytes.Load() - s.lastBytes; pending > 0 {
+			if dt := now.Sub(s.lastSample).Seconds(); dt >= 0.1 {
+				if instant := float64(pending) / dt; instant > bps {
+					bps = instant
+				}
+			}
+		}
 	}
 	s.mu.Unlock()
 	healthy, reason := s.health(now, anyDown)
@@ -453,4 +466,43 @@ func (m *MuxPacketConn) Stats() []TransportStat {
 		out[i] = s.stat(now, anyDown)
 	}
 	return out
+}
+
+// byteRateSampler estimates bytes/sec from a cumulative counter
+// observed at poll time (used for the lone non-striped transport,
+// whose DownBps was previously never set and always showed 0).
+type byteRateSampler struct {
+	mu         sync.Mutex
+	ewmaBps    float64
+	lastSample time.Time
+	lastBytes  uint64
+	lastSeen   time.Time
+}
+
+func (r *byteRateSampler) observe(total uint64, now time.Time) float64 {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if total > r.lastBytes {
+		r.lastSeen = now
+	}
+	if r.lastSample.IsZero() {
+		r.lastSample, r.lastBytes = now, total
+		return 0
+	}
+	dt := now.Sub(r.lastSample)
+	if dt >= 100*time.Millisecond && total >= r.lastBytes {
+		instant := float64(total-r.lastBytes) / dt.Seconds()
+		alpha := 1 - math.Exp(-float64(dt)/float64(stripeTau))
+		if r.ewmaBps == 0 {
+			r.ewmaBps = instant
+		} else {
+			r.ewmaBps += alpha * (instant - r.ewmaBps)
+		}
+		r.lastSample, r.lastBytes = now, total
+	}
+	bps := r.ewmaBps
+	if bps > 0 && !r.lastSeen.IsZero() {
+		bps *= math.Exp(-float64(now.Sub(r.lastSeen)) / float64(stripeTau))
+	}
+	return bps
 }

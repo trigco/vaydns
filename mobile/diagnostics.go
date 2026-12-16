@@ -94,6 +94,21 @@ func buildDiagnosticsDead(list []sessionInfo, dead []deadCombo, now time.Time) d
 				ds.Pipes = append(ds.Pipes, diagPipeFrom(t))
 			}
 		}
+		// Per-pipe rows must not read 0 while the session total
+		// moves: if transport rates are all zero (sampler not yet
+		// primed), distribute the measured session throughput.
+		if len(ds.Pipes) > 0 && ds.ThroughputBps > 0 {
+			sum := 0.0
+			for _, pipe := range ds.Pipes {
+				sum += pipe.DownBps
+			}
+			if sum == 0 {
+				share := ds.ThroughputBps / float64(len(ds.Pipes))
+				for i := range ds.Pipes {
+					ds.Pipes[i].DownBps = share
+				}
+			}
+		}
 		snap.Sessions = append(snap.Sessions, ds)
 	}
 	for _, d := range dead {

@@ -280,48 +280,81 @@ func TestCountingConnBytesAndActiveFlows(t *testing.T) {
 func TestSelectSessionsStripingMapping(t *testing.T) {
 	resolvers := []resolverEntry{{label: "1.1.1.1"}, {label: "9.9.9.9"}, {label: "8.8.8.8"}, {label: "8.8.4.4"}}
 	records := []string{"txt", "null", "caa", "https"}
-	// 4x4: ONE striped session x 4 resolvers (device collapse fix:
-	// parallel polling sessions compete for carrier qps budget).
-	got := selectSessions(records, resolvers)
-	if len(got) != 1 {
-		t.Fatalf("4x4 sessions = %d, want 1", len(got))
+	total := func(cs []combo) int {
+		n := 0
+		for _, c := range cs {
+			n += len(c.resolverList())
+		}
+		return n
 	}
-	if len(got[0].resolverList()) != 4 {
-		t.Errorf("session %s resolvers = %d, want 4 striped", got[0], len(got[0].resolverList()))
+	// Owner case: many records x 2 resolvers = 4 sessions, each
+	// striped over both resolvers (was: 1 session, 1 record).
+	got := selectSessions(records, resolvers[:2])
+	if len(got) != 4 || total(got) != 8 {
+		t.Fatalf("4x2 = %d sessions/%d transports, want 4/8: %v", len(got), total(got), got)
 	}
-	if got[0].recordType != "txt" {
-		t.Errorf("favorite record first: %v", got)
+	for i, c := range got {
+		if c.recordType != records[i] || len(c.resolverList()) != 2 {
+			t.Errorf("4x2 session %d = %s, want %s striped x2", i, c, records[i])
+		}
 	}
-	// 3 records x 4 resolvers (owner device case): also 1x4, not 2x4.
-	if got := selectSessions(records[:3], resolvers); len(got) != 1 || len(got[0].resolverList()) != 4 {
-		t.Errorf("3x4 = %v, want 1 session x 4 resolvers", got)
+	// 4x4: 4 sessions x rotating pairs, total transports capped at 8,
+	// every resolver used.
+	got = selectSessions(records, resolvers)
+	if len(got) != 4 || total(got) != 8 {
+		t.Fatalf("4x4 = %d/%d, want 4/8", len(got), total(got))
 	}
-	// More than 4 resolvers: capped at maxStripedTransports.
+	seen := map[string]bool{}
+	for _, c := range got {
+		for _, r := range c.resolverList() {
+			seen[r.label] = true
+		}
+	}
+	if len(seen) != 4 {
+		t.Errorf("4x4 resolvers used = %v, want all 4", seen)
+	}
+	// 2 records x 4 resolvers: 2 sessions, each striped x4.
+	if got = selectSessions(records[:2], resolvers); len(got) != 2 || total(got) != 8 {
+		t.Errorf("2x4 = %v, want 2 sessions x4", got)
+	}
+	// 3x3: 3 sessions, total <= 8.
+	if got = selectSessions(records[:3], resolvers[:3]); len(got) != 3 || total(got) > 8 {
+		t.Errorf("3x3 = %v total %d", got, total(got))
+	}
+	// 1 record x many resolvers: one striped session, capped at 4.
 	many := append(append([]resolverEntry{}, resolvers...), resolverEntry{label: "9.9.9.10"}, resolverEntry{label: "1.0.0.1"})
-	if got := selectSessions(records, many); len(got) != 1 || len(got[0].resolverList()) != maxStripedTransports {
-		t.Errorf("4x6 = %v, want 1 session x %d resolvers", got, maxStripedTransports)
+	if got = selectSessions(records[:1], many); len(got) != 1 || len(got[0].resolverList()) != maxStripedTransports {
+		t.Errorf("1x6 = %v, want 1 session x %d", got, maxStripedTransports)
 	}
-	// 1 record x 4 resolvers: one striped session.
-	if got := selectSessions(records[:1], resolvers); len(got) != 1 || len(got[0].resolverList()) != 4 {
-		t.Errorf("1x4 = %v, want 1 session x 4 resolvers", got)
+	if got = selectSessions(records[:1], resolvers); len(got) != 1 || len(got[0].resolverList()) != 4 {
+		t.Errorf("1x4 = %v, want 1 session x 4", got)
 	}
-	// 4 records x 1 resolver: unchanged legacy behavior, 4 sessions.
+	// Many records x 1 resolver: legacy, one session per record.
 	got = selectSessions(records, resolvers[:1])
 	if len(got) != 4 {
 		t.Fatalf("4x1 sessions = %d, want 4", len(got))
 	}
 	for _, c := range got {
-		if len(c.resolverList()) != 1 || c.String() == "" {
+		if len(c.resolverList()) != 1 {
 			t.Errorf("4x1 session %s should be single-resolver", c)
 		}
 	}
-	// 1x1 unchanged.
-	if got := selectSessions(records[:1], resolvers[:1]); len(got) != 1 || got[0].String() != "TXT via 1.1.1.1" {
+	// 1x1 unchanged; striped status string.
+	if got = selectSessions(records[:1], resolvers[:1]); len(got) != 1 || got[0].String() != "TXT via 1.1.1.1" {
 		t.Errorf("1x1 = %v", got)
 	}
-	// Status string shows striped resolvers.
-	if got := selectSessions(records[:1], resolvers[:2]); got[0].String() != "TXT via 1.1.1.1+9.9.9.9" {
+	if got = selectSessions(records[:1], resolvers[:2]); got[0].String() != "TXT via 1.1.1.1+9.9.9.9" {
 		t.Errorf("striped String = %q", got[0].String())
+	}
+	// Pacing budget split: aggregate stays at budget.
+	if p := sessionPacing(config{}, 2, 4); p != 300 {
+		t.Errorf("pacing 4 sessions = %v, want 300 (1200/4)", p)
+	}
+	if p := sessionPacing(config{}, 1, 4); p != 250 {
+		t.Errorf("pacing single-resolver 4 sessions = %v, want 250", p)
+	}
+	if p := sessionPacing(config{sharedRps: -1}, 2, 4); p != 0 {
+		t.Errorf("pacing disabled = %v, want 0", p)
 	}
 }
 

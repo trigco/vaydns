@@ -70,7 +70,7 @@ type pipeStats struct {
 const (
 	// Throughput EWMA time constant: long enough to smooth DNS burstiness,
 	// short enough to follow a pipe going bad within a download.
-	throughputTau = 5 * time.Second
+	throughputTau = 2 * time.Second
 	// Recent errors stop penalizing a pipe after about a minute.
 	errorTau = 60 * time.Second
 	// Exploration floor: this share of picks is uniform across live pipes,
@@ -156,10 +156,23 @@ func (s *pipeStats) recordBytes(up, down int, now time.Time) {
 func (s *pipeStats) throughputAt(now time.Time) float64 {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.ewmaBps == 0 || s.lastActivity.IsZero() {
+	if s.lastActivity.IsZero() {
 		return 0
 	}
-	return s.ewmaBps * math.Exp(-float64(now.Sub(s.lastActivity))/float64(throughputTau))
+	bps := s.ewmaBps * math.Exp(-float64(now.Sub(s.lastActivity))/float64(throughputTau))
+	// Bytes since the last EWMA sample count immediately, so a
+	// pipe that just started moving does not read 0.
+	if !s.lastSample.IsZero() {
+		total := s.bytesUp.Load() + s.bytesDown.Load()
+		if total > s.lastSampleByte {
+			if dt := now.Sub(s.lastSample).Seconds(); dt >= 0.1 {
+				if instant := float64(total-s.lastSampleByte) / dt; instant > bps {
+					bps = instant
+				}
+			}
+		}
+	}
+	return bps
 }
 
 // weight is the selection weight for pick(): sqrt of effective throughput

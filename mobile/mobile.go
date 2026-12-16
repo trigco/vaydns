@@ -102,6 +102,7 @@ type combo struct {
 	recordType string
 	resolver   resolverEntry
 	resolvers  []resolverEntry
+	workers    int // per-transport UDP workers, 0 = attempt default
 }
 
 func (c combo) String() string {
@@ -537,48 +538,74 @@ func selectCombos(recordTypes []string, resolvers []resolverEntry, limit int) []
 	return combos
 }
 
-// maxStripedTransports caps total DNS transports (sessions x resolvers).
-// Device test (2026-12-15): 3 records x 4 resolvers ran 2 sessions x 4
-// resolvers = 8 polling transports and collapsed to ~600 kbps vs
-// 3 Mbps at 1x1 — query flooding / carrier qps cap / retransmission
-// contention, not a shared-cap plateau. Keep total transports <= 4.
-const maxStripedTransports = 4
+// Transport caps. Device test (2026-12-15): 2 sessions x 4 resolvers
+// = 8 UNPACED polling transports collapsed to ~600 kbps vs 3 Mbps at
+// 1x1. The fix then was one striped session, but that took only ONE
+// record type whenever 2+ resolvers were selected (owner report
+// 2026-12-16: 1 resolver x many records connects many sessions, 2
+// resolvers x many records connects one). Now: up to maxSessions
+// record sessions, each striped across a rotating subset of the
+// selected resolvers, total transports <= maxTotalTransports, and
+// the query-pacing budget is SPLIT across sessions (see run), so
+// aggregate qps stays at the carrier-safe budget instead of scaling
+// with session count.
+const (
+	maxStripedTransports = 4 // resolvers striped into one session
+	maxTotalTransports   = 8 // sessions x resolvers ceiling
+)
 
-// selectSessions maps the user's record x resolver selection to striped
-// sessions. With multiple resolvers there is exactly ONE striped session
-// (favorite record type first, up to maxStripedTransports resolvers):
-// parallel sessions each poll independently and compete for the same
-// carrier query-rate budget, which collapsed device throughput 5x.
-// Record diversity returns in Phase 2 (unified server, multi-QTYPE
-// striping in one session). With a single resolver, legacy behavior is
-// unchanged: one session per record type, up to maxSessions.
+// selectSessions maps the user's record x resolver selection to
+// sessions:
+//   - 1 resolver: one session per record type (up to maxSessions).
+//   - 1 record, many resolvers: one striped session (<=4 resolvers).
+//   - many x many: up to maxSessions record sessions, each striped
+//     across a rotating resolver subset so every selected resolver
+//     is used and total transports stay <= maxTotalTransports.
+//     E.g. 4 records x 2 resolvers = 4 sessions x 2; 4x4 = 4
+//     sessions x rotating pairs; 2x4 = 2 sessions x 4.
 func selectSessions(recordTypes []string, resolvers []resolverEntry) []combo {
 	if len(recordTypes) == 0 || len(resolvers) == 0 {
 		return nil
-	}
-	if len(resolvers) > 1 {
-		if len(resolvers) > maxStripedTransports {
-			resolvers = resolvers[:maxStripedTransports]
-		}
-		return []combo{{
-			recordType: recordTypes[0],
-			resolver:   resolvers[0],
-			resolvers:  append([]resolverEntry(nil), resolvers...),
-		}}
 	}
 	sessions := len(recordTypes)
 	if sessions > maxSessions {
 		sessions = maxSessions
 	}
+	per := len(resolvers)
+	if per > maxStripedTransports {
+		per = maxStripedTransports
+	}
+	if sessions > 1 && per > maxTotalTransports/sessions {
+		per = maxTotalTransports / sessions
+	}
+	if per < 1 {
+		per = 1
+	}
 	combos := make([]combo, 0, sessions)
 	for i := 0; i < sessions; i++ {
+		sub := make([]resolverEntry, 0, per)
+		for j := 0; j < per; j++ {
+			sub = append(sub, resolvers[(i+j)%len(resolvers)])
+		}
 		combos = append(combos, combo{
 			recordType: recordTypes[i],
-			resolver:   resolvers[0],
-			resolvers:  append([]resolverEntry(nil), resolvers...),
+			resolver:   sub[0],
+			resolvers:  sub,
 		})
 	}
 	return combos
+}
+
+// sessionPacing splits the total query-pacing budget across sessions
+// so aggregate qps does not scale with session count. Returns the
+// per-session SharedRPS to set on each session's config copy, or 0
+// when pacing is disabled / per-resolver pacing replaces it.
+func sessionPacing(cfg config, numResolvers, numSessions int) float64 {
+	budget := effectiveSharedRPS(cfg, numResolvers)
+	if budget <= 0 || numSessions <= 1 {
+		return budget
+	}
+	return budget / float64(numSessions)
 }
 
 // lastPool is the most recent run's session pool, kept for diagnostics
@@ -660,12 +687,29 @@ func run(ctx context.Context, cfg config, cb Callback, done chan struct{}, gen i
 
 	runCtx, cancelRun := context.WithCancel(ctx)
 	defer cancelRun()
+	totalTransports := 0
+	for _, c := range combos {
+		totalTransports += len(c.resolverList())
+	}
+	perSessionRPS := sessionPacing(cfg, len(cfg.resolvers), len(combos))
 	var wg sync.WaitGroup
 	for _, c := range combos {
 		wg.Add(1)
 		go func(c combo) {
 			defer wg.Done()
-			sessionWorker(runCtx, cfg, c, pool, len(combos) == 1)
+			scfg := cfg
+			if perSessionRPS > 0 {
+				scfg.sharedRps = perSessionRPS
+			}
+			if totalTransports > 1 {
+				// Shared in-flight query budget across all
+				// transports, not per session.
+				c.workers = 100 / totalTransports
+				if c.workers < 8 {
+					c.workers = 8
+				}
+			}
+			sessionWorker(runCtx, scfg, c, pool, len(combos) == 1)
 		}(c)
 	}
 
@@ -723,7 +767,9 @@ func attempt(ctx context.Context, cfg config, c combo, socksAddr string, mtu int
 	// share a 50-worker total budget: each worker is an in-flight DNS
 	// query, and flooding a carrier qps cap collapses goodput.
 	workers := 100
-	if len(resolvers) > 1 {
+	if c.workers > 0 {
+		workers = c.workers
+	} else if len(resolvers) > 1 {
 		workers = 50 / len(resolvers)
 		if workers < 10 {
 			workers = 10

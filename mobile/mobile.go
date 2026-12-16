@@ -132,6 +132,7 @@ type config struct {
 	resolvers      []resolverEntry // normalized for the transport, primary first
 	recordTypes    []string
 	mtu            int     // 0 = adaptive per session
+	bufferSizeKB   int     // 0 = default 4MB smux stream buffer
 	rps            float64 // per-resolver query pacing, 0 = unlimited
 	sharedRps      float64 // total query pacing across transports, 0 = default when striped
 	socksAddr      string
@@ -150,6 +151,7 @@ type rawConfig struct {
 	SocksAddr             string   `json:"socksAddr"`
 	ConnectTimeoutSeconds float64  `json:"connectTimeoutSeconds"`
 	MTU                   int      `json:"mtu"`
+	BufferSizeKB          int      `json:"bufferSizeKB"`
 	RPS                   float64  `json:"rps"`       // per-resolver DNS query pacing
 	SharedRPS             float64  `json:"sharedRps"` // total DNS query pacing across striped transports
 }
@@ -259,10 +261,14 @@ func parseConfig(configJSON string) (config, error) {
 		}
 	}
 
-	if raw.MTU < 0 || (raw.MTU > 0 && raw.MTU < 512) || raw.MTU > 4096 {
-		return config{}, errors.New("mtu must be 0 (adaptive) or between 512 and 4096")
+	if raw.MTU < 0 || (raw.MTU > 0 && raw.MTU < 512) || raw.MTU > 1500 {
+		return config{}, errors.New("mtu must be 0 (adaptive) or between 512 and 1500")
 	}
 	cfg.mtu = raw.MTU
+	if raw.BufferSizeKB < 0 || raw.BufferSizeKB > 16384 {
+		return config{}, errors.New("bufferSizeKB must be between 0 and 16384")
+	}
+	cfg.bufferSizeKB = raw.BufferSizeKB
 	if raw.RPS < 0 {
 		return config{}, errors.New("rps must be non-negative")
 	}
@@ -815,6 +821,18 @@ func attempt(ctx context.Context, cfg config, c combo, socksAddr string, mtu int
 	// window-limited on high-RTT resolver paths.
 	tunnel.PacketQueueSize = 2048
 	tunnel.KCPWindowSize = 1024
+	if cfg.bufferSizeKB > 0 {
+		tunnel.BufferSize = cfg.bufferSizeKB * 1024
+		// Scale KCP window with buffer (segments ~1KB): bigger buffer
+		// only helps if window can fill it on high-RTT paths.
+		if w := cfg.bufferSizeKB / 4; w > tunnel.KCPWindowSize {
+			if w > 4096 {
+				w = 4096
+			}
+			tunnel.KCPWindowSize = w
+			tunnel.PacketQueueSize = 2 * w
+		}
+	}
 	if mtu > 0 {
 		// Cap downstream DNS response size (EDNS) and KCP packet size so
 		// restrictive resolvers (512/1000/1400 limits) still pass traffic.
@@ -887,6 +905,7 @@ func attempt(ctx context.Context, cfg config, c combo, socksAddr string, mtu int
 				return
 			}
 			wd := newNoDataWatchdog(time.Now())
+			wd.mtu = mtu
 			ticker := time.NewTicker(time.Second)
 			defer ticker.Stop()
 			for {

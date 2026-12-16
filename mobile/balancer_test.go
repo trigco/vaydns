@@ -363,7 +363,7 @@ func TestMTULevelsFor(t *testing.T) {
 		cfg  int
 		want []int
 	}{
-		{0, []int{1500, 1400, 1232, 1000, 512}},
+		{0, []int{1400, 1232, 1000, 512}}, // auto never starts at 1500
 		{1500, []int{1500, 1400, 1232, 1000, 512}},
 		{1400, []int{1400, 1232, 1000, 512}},
 		{1000, []int{1000, 512}},
@@ -473,5 +473,57 @@ func TestFormatSessionUnhealthyReason(t *testing.T) {
 	want := "(no-data q=340 empty=210 trunc=12 err=0 maxresp=512)"
 	if !strings.Contains(got, want) {
 		t.Errorf("formatSession = %q, want containing %q", got, want)
+	}
+}
+
+func TestWatchdogTrickleStepDown(t *testing.T) {
+	t0 := time.Now()
+	stat := func(q, poll, payload uint64) client.TransportStat {
+		return client.TransportStat{Name: "8.8.8.8:53", Queries: q, PollQueries: poll, RespPayloadBytes: payload}
+	}
+	// MTU 1500 fragment-drop: many data queries, trickle payload.
+	wd := newNoDataWatchdog(t0)
+	wd.mtu = 1500
+	wd.observe(t0.Add(time.Second), []client.TransportStat{stat(50, 10, 2000)})
+	if r := wd.observe(t0.Add(8*time.Second), []client.TransportStat{stat(400, 60, 8000)}); r != "trickle" {
+		t.Errorf("trickle verdict = %q, want trickle", r)
+	}
+	// Healthy flow at 1500: no trigger.
+	wd = newNoDataWatchdog(t0)
+	wd.mtu = 1500
+	wd.observe(t0.Add(time.Second), []client.TransportStat{stat(50, 10, 2000)})
+	if r := wd.observe(t0.Add(8*time.Second), []client.TransportStat{stat(400, 60, 900000)}); r != "" {
+		t.Errorf("healthy 1500 triggered: %q", r)
+	}
+	// Small MTU: trickle check disabled.
+	wd = newNoDataWatchdog(t0)
+	wd.mtu = 512
+	wd.observe(t0.Add(time.Second), []client.TransportStat{stat(50, 10, 2000)})
+	if r := wd.observe(t0.Add(8*time.Second), []client.TransportStat{stat(400, 60, 8000)}); r == "trickle" {
+		t.Errorf("512 trickle should not fire")
+	}
+	// Idle at 1500: few data queries, no trigger.
+	wd = newNoDataWatchdog(t0)
+	wd.mtu = 1500
+	wd.observe(t0.Add(time.Second), []client.TransportStat{stat(12, 10, 2000)})
+	if r := wd.observe(t0.Add(8*time.Second), []client.TransportStat{stat(16, 12, 2200)}); r != "" {
+		t.Errorf("idle 1500 triggered: %q", r)
+	}
+}
+
+func TestResolverMTUMemory(t *testing.T) {
+	c := combo{recordType: "txt", resolver: resolverEntry{label: "9.9.9.9", addr: "9.9.9.9:53"}}
+	levels := mtuLevelsFor(1500)
+	if got := rememberedMTULevel(c, levels); got != 0 {
+		t.Fatalf("fresh level = %d, want 0", got)
+	}
+	rememberMTUFailed(c, 1500)
+	rememberMTUFailed(c, 1400)
+	if got := levels[rememberedMTULevel(c, levels)]; got != 1232 {
+		t.Fatalf("after failures start MTU = %d, want 1232", got)
+	}
+	rememberMTUWorking(c, 1232)
+	if got := levels[rememberedMTULevel(c, levels)]; got != 1232 {
+		t.Fatalf("working start MTU = %d, want 1232", got)
 	}
 }

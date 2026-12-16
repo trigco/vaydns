@@ -32,7 +32,7 @@ const (
 	// to a maximum of maxPollDelay. The poll timer is reset to
 	// initPollDelay whenever an a send occurs that is not the result of the
 	// poll timer expiring.
-	initPollDelay       = 10 * time.Millisecond
+	initPollDelay       = 25 * time.Millisecond // proven; 10ms flooded pacing budget with empty polls (v0.8.26 speed regression)
 	maxPollDelay        = 10 * time.Second
 	pollDelayMultiplier = 2.0
 
@@ -45,14 +45,14 @@ const (
 	// heat with zero user traffic. Active traffic (large packet or
 	// >=idlePayloadThreshold downstream bytes) restores the fast
 	// 25ms path immediately.
-	idlePollDelay        = 150 * time.Millisecond
-	idleActivityWindow   = 8 * time.Second
+	idlePollDelay        = 500 * time.Millisecond
+	idleActivityWindow   = 3 * time.Second
 	idleDataThreshold    = 128 // bytes; keepalive KCP packets are smaller
-	idlePayloadThreshold = 256 // downstream bytes between sends
+	idlePayloadThreshold = 512 // downstream bytes between sends
 
 	// A limit on the number of empty poll requests we may send in a burst
 	// as a result of receiving data.
-	pollLimit = 32
+	pollLimit = 16
 )
 
 // base32Encoding is a base32 encoding without padding.
@@ -84,7 +84,7 @@ func NewRateLimiter(rps float64) *RateLimiter {
 	// instantly and pacing never engages (measured: shared-1200
 	// limiter still emitted ~2550 qps over a 0.9s download), which
 	// is exactly the query flooding a carrier cap punishes.
-	capacity := rps / 4 // 250ms burst: new-flow/video burst without sustained flooding
+	capacity := rps / 10 // 100ms burst; rps/4 flooded the carrier cap (v0.8.26)
 	if capacity < 1 {
 		capacity = 1
 	}

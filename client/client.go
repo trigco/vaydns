@@ -217,6 +217,7 @@ type Tunnel struct {
 	HandshakeTimeout     time.Duration // default: 15s
 	EDNSSize             int           // advertised EDNS UDP size (0 = 4096); caps downstream response size
 	MaxMTU               int           // cap on KCP MTU (0 = auto)
+	BufferSize           int           // smux stream buffer bytes (0 = 1MB proven default); receive = 2x
 	PacketQueueSize      int           // default: QueueSize (512)
 	KCPWindowSize        int           // default: PacketQueueSize/2
 	// KCPFastResend is the KCP fast-retransmit threshold (segments).
@@ -699,6 +700,13 @@ func noiseHandshakeContext(ctx context.Context, conn *kcp.UDPSession, pubkey []b
 	return rw, nil
 }
 
+func (t *Tunnel) effectiveBufferSize() int {
+	if t.BufferSize >= 256*1024 && t.BufferSize <= 32*1024*1024 {
+		return t.BufferSize
+	}
+	return 1 * 1024 * 1024 // proven default; bigger via buffer setting
+}
+
 // InitiateSmuxSession establishes a multiplexed session over the Noise channel.
 func (t *Tunnel) InitiateSmuxSession() error {
 	t.applyDefaults()
@@ -707,8 +715,8 @@ func (t *Tunnel) InitiateSmuxSession() error {
 	smuxConfig.Version = 2
 	smuxConfig.KeepAliveInterval = t.KeepAlive
 	smuxConfig.KeepAliveTimeout = t.IdleTimeout
-	smuxConfig.MaxStreamBuffer = 4 * 1024 * 1024
-	smuxConfig.MaxReceiveBuffer = 8 * 1024 * 1024
+	smuxConfig.MaxStreamBuffer = t.effectiveBufferSize()
+	smuxConfig.MaxReceiveBuffer = 2 * t.effectiveBufferSize()
 	sess, err := smux.Client(t.noiseChannel, smuxConfig)
 	if err != nil {
 		return fmt.Errorf("opening smux session: %v", err)
@@ -1104,8 +1112,8 @@ func (t *Tunnel) createSession(ctx context.Context, mtu int) (*kcp.UDPSession, *
 	smuxConfig.Version = 2
 	smuxConfig.KeepAliveInterval = t.KeepAlive
 	smuxConfig.KeepAliveTimeout = t.IdleTimeout
-	smuxConfig.MaxStreamBuffer = 4 * 1024 * 1024
-	smuxConfig.MaxReceiveBuffer = 8 * 1024 * 1024
+	smuxConfig.MaxStreamBuffer = t.effectiveBufferSize()
+	smuxConfig.MaxReceiveBuffer = 2 * t.effectiveBufferSize()
 	sess, err := smux.Client(rw, smuxConfig)
 	if err != nil {
 		conn.Close()

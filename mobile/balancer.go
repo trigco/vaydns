@@ -496,9 +496,16 @@ func freePort() (int, error) {
 // sessionWorker reacts by retrying at the next lower level.
 var errMTUStepDown = errors.New("connected but no downstream data")
 
-// mtuLevels are tried in order in adaptive mode: some resolvers pass
-// 1400-byte DNS responses, others only 1000 or 512.
-var mtuLevels = []int{1500, 1400, 1232, 1000, 512}
+// mtuLevels are tried in order in adaptive mode. Auto starts at the
+// proven 1400, NOT 1500: v0.8.26 auto-1500 passed the handshake
+// (small packets) but bulk responses fragmented and the carrier
+// dropped the fragments, leaving a connected trickle (~100 B/s,
+// nothing loaded). 1500 stays available as a manual cap, guarded
+// by the trickle watchdog below which steps down on proven stall.
+var mtuLevels = []int{1400, 1232, 1000, 512}
+
+// mtuLadderAll includes manual-only 1500 for fixed-cap ladders.
+var mtuLadderAll = []int{1500, 1400, 1232, 1000, 512}
 
 // mtuLevelsFor returns the step-down ladder for a config MTU. A fixed
 // MTU is a cap, not a pin: levels at or below it remain available for
@@ -509,12 +516,80 @@ func mtuLevelsFor(cfgMTU int) []int {
 		return append([]int(nil), mtuLevels...)
 	}
 	levels := []int{cfgMTU}
-	for _, l := range mtuLevels {
+	for _, l := range mtuLadderAll {
 		if l < cfgMTU {
 			levels = append(levels, l)
 		}
 	}
 	return levels
+}
+
+// Per-resolver MTU memory: many resolvers refuse/truncate records at
+// high MTU but work lower. Remember the working ceiling per
+// record+resolver so reconnects start at a level that connects
+// instead of re-failing down the whole ladder every time.
+var resolverMTUMemory = struct {
+	sync.Mutex
+	working map[string]int // highest MTU proven to carry data
+	ceiling map[string]int // MTU at/above which connect/data failed
+}{working: map[string]int{}, ceiling: map[string]int{}}
+
+func mtuMemoryKey(c combo) []string {
+	keys := []string{}
+	for _, r := range c.resolverList() {
+		keys = append(keys, c.recordType+"|"+r.addr)
+	}
+	return keys
+}
+
+// rememberedMTULevel returns start index into levels from memory.
+func rememberedMTULevel(c combo, levels []int) int {
+	resolverMTUMemory.Lock()
+	defer resolverMTUMemory.Unlock()
+	limit := 0
+	for _, k := range mtuMemoryKey(c) {
+		if w := resolverMTUMemory.working[k]; w > 0 && (limit == 0 || w < limit) {
+			limit = w
+		}
+		if ceil := resolverMTUMemory.ceiling[k]; ceil > 0 && (limit == 0 || ceil-1 < limit) {
+			limit = ceil - 1
+		}
+	}
+	if limit <= 0 {
+		return 0
+	}
+	for i, l := range levels {
+		if l <= limit {
+			return i
+		}
+	}
+	return len(levels) - 1
+}
+
+func rememberMTUWorking(c combo, mtu int) {
+	resolverMTUMemory.Lock()
+	defer resolverMTUMemory.Unlock()
+	for _, k := range mtuMemoryKey(c) {
+		if mtu > resolverMTUMemory.working[k] {
+			resolverMTUMemory.working[k] = mtu
+		}
+		if ceil := resolverMTUMemory.ceiling[k]; ceil > 0 && ceil <= mtu {
+			delete(resolverMTUMemory.ceiling, k)
+		}
+	}
+}
+
+func rememberMTUFailed(c combo, mtu int) {
+	resolverMTUMemory.Lock()
+	defer resolverMTUMemory.Unlock()
+	for _, k := range mtuMemoryKey(c) {
+		if ceil := resolverMTUMemory.ceiling[k]; ceil == 0 || mtu < ceil {
+			resolverMTUMemory.ceiling[k] = mtu
+		}
+		if resolverMTUMemory.working[k] >= mtu {
+			delete(resolverMTUMemory.working, k)
+		}
+	}
 }
 
 // noDataWatchdog detects connect-but-no-traffic after a session is
@@ -530,6 +605,7 @@ func mtuLevelsFor(cfgMTU int) []int {
 // whose pongs grow downstream payload, resetting the no-data clock.
 type noDataWatchdog struct {
 	connectedAt time.Time
+	mtu         int // 0 = unknown (tests): trickle check enabled
 	per         map[string]*watchdogTransport
 }
 
@@ -543,6 +619,13 @@ type watchdogTransport struct {
 	truncWindowBase uint64
 	truncWindowAt   time.Time
 	seen            bool
+	// Trickle window: data queries vs downstream payload growth.
+	// Fragment-drop at oversized EDNS (1500) lets small responses
+	// through, so payload grows a little and the no-data clock
+	// never fires, yet nothing actually loads.
+	trickleAt      time.Time
+	tricklePayload uint64
+	trickleDataQ   uint64
 }
 
 const (
@@ -551,6 +634,16 @@ const (
 	watchdogMinDataQueries   = 20
 	watchdogTruncGracePeriod = 2 * time.Second
 	watchdogTruncWindow      = 10 * time.Second
+	// Trickle: >=30 data queries in 6s but <16KB downstream
+	// payload (<~2.7KB/s while apps are clearly trying) at a
+	// large MTU means bulk responses are being lost (fragment
+	// drop / size cap), not a slow-but-working path: even
+	// 50KB/s grows the window 18x past the threshold. Idle
+	// tunnels send ~1-2 data queries (keepalive) per window.
+	watchdogTrickleWindow   = 6 * time.Second
+	watchdogTrickleMinDataQ = 30
+	watchdogTrickleMaxBytes = 16 * 1024
+	watchdogTrickleMinMTU   = 1400
 )
 
 func newNoDataWatchdog(connectedAt time.Time) *noDataWatchdog {
@@ -587,6 +680,9 @@ func (w *noDataWatchdog) observe(now time.Time, stats []client.TransportStat) st
 			wt.dataQAtPayload = dataQ
 			wt.truncWindowBase = 0
 			wt.truncWindowAt = w.connectedAt
+			wt.trickleAt = now
+			wt.tricklePayload = t.RespPayloadBytes
+			wt.trickleDataQ = dataQ
 			if t.TruncatedResponses < watchdogTruncThreshold {
 				wt.truncWindowBase = t.TruncatedResponses
 			}
@@ -611,6 +707,8 @@ func (w *noDataWatchdog) observe(now time.Time, stats []client.TransportStat) st
 				reason = client.ReasonNoData
 			}
 			reasons = append(reasons, reason)
+		case w.trickleBad(now, wt, t, dataQ):
+			reasons = append(reasons, "trickle")
 		default:
 			allBad = false // at least one transport is carrying data
 		}
@@ -619,6 +717,25 @@ func (w *noDataWatchdog) observe(now time.Time, stats []client.TransportStat) st
 		return ""
 	}
 	return strings.Join(reasons, "+")
+}
+
+// trickleBad reports a proven stall window and re-baselines the
+// window either way once it matures, so a healthy burst resets it.
+func (w *noDataWatchdog) trickleBad(now time.Time, wt *watchdogTransport, t client.TransportStat, dataQ uint64) bool {
+	if w.mtu > 0 && w.mtu < watchdogTrickleMinMTU {
+		return false // small MTU: low bytes/query is expected
+	}
+	if wt.trickleAt.IsZero() {
+		wt.trickleAt, wt.tricklePayload, wt.trickleDataQ = now, t.RespPayloadBytes, dataQ
+		return false
+	}
+	if now.Sub(wt.trickleAt) < watchdogTrickleWindow {
+		return false
+	}
+	dq := dataQ - wt.trickleDataQ
+	dp := t.RespPayloadBytes - wt.tricklePayload
+	wt.trickleAt, wt.tricklePayload, wt.trickleDataQ = now, t.RespPayloadBytes, dataQ
+	return dq >= watchdogTrickleMinDataQ && dp < watchdogTrickleMaxBytes
 }
 
 // comboRotator picks the next record type when the current one is
@@ -673,8 +790,8 @@ func (r *comboRotator) markDeadAndNext(current string, now time.Time) (next stri
 // again later while siblings carry traffic.
 func sessionWorker(ctx context.Context, cfg config, c combo, pool *sessionPool, allowRotate bool) {
 	delay := time.Second
-	level := 0
 	levels := mtuLevelsFor(cfg.mtu)
+	level := rememberedMTULevel(c, levels)
 	rotator := newComboRotator(cfg.recordTypes)
 	stats := pool.statsFor(c)
 	first := true
@@ -705,6 +822,7 @@ func sessionWorker(ctx context.Context, cfg config, c combo, pool *sessionPool, 
 		reason := ""
 		switch {
 		case errors.Is(err, errMTUStepDown) && level < len(levels)-1:
+			rememberMTUFailed(c, mtu)
 			// Connected but downstream dead/truncated at this MTU
 			// (local resolver size cap): step down and retry at once.
 			level++
@@ -715,12 +833,14 @@ func sessionWorker(ctx context.Context, cfg config, c combo, pool *sessionPool, 
 			// type/resolver path itself carries no downstream.
 			dead, reason = true, err.Error()
 		case connected:
+			rememberMTUWorking(c, mtu)
 			delay = time.Second
 			connectFails = 0
 		default:
 			// Adaptive MTU: this resolver may cap DNS response size;
 			// step down and retry sooner. A full ladder with no
 			// connect at all also indicts the record type.
+			rememberMTUFailed(c, mtu)
 			level++
 			connectFails++
 			if connectFails >= len(levels) {
@@ -733,7 +853,7 @@ func sessionWorker(ctx context.Context, cfg config, c combo, pool *sessionPool, 
 		}
 		if dead {
 			pool.markDead(c, reason, time.Now())
-			level = 0
+			level = rememberedMTULevel(c, levels)
 			if allowRotate {
 				if next, ok := rotator.markDeadAndNext(c.recordType, time.Now()); ok {
 					log.Warnf("rotating record type %s -> %s (dead on selected resolvers)", c.recordType, next)

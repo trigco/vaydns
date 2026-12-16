@@ -94,15 +94,20 @@ func buildDiagnosticsDead(list []sessionInfo, dead []deadCombo, now time.Time) d
 				ds.Pipes = append(ds.Pipes, diagPipeFrom(t))
 			}
 		}
-		// Per-pipe rows must not read 0 while the session total
-		// moves: if transport rates are all zero (sampler not yet
-		// primed), distribute the measured session throughput.
-		if len(ds.Pipes) > 0 && ds.ThroughputBps > 0 {
+		// Total MUST equal the sum of the pipe rows the user sees:
+		// session throughput (bytesDown delta sampler) and pipe
+		// DownBps (EWMA) use different windows, so they disagreed
+		// wildly at low rates (total 94 B/s vs pipes 241+708).
+		// When pipes exist, total is their sum; the delta sampler
+		// only fills in before pipe rates prime (all zero).
+		if len(ds.Pipes) > 0 {
 			sum := 0.0
 			for _, pipe := range ds.Pipes {
 				sum += pipe.DownBps
 			}
-			if sum == 0 {
+			if sum > 0 {
+				ds.ThroughputBps = sum
+			} else if ds.ThroughputBps > 0 {
 				share := ds.ThroughputBps / float64(len(ds.Pipes))
 				for i := range ds.Pipes {
 					ds.Pipes[i].DownBps = share

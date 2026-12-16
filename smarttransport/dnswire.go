@@ -4,10 +4,12 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/base32"
+	"encoding/base64"
 	"encoding/binary"
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"net"
 	"strings"
 	"sync"
@@ -18,15 +20,57 @@ import (
 
 // DNS wire integration. Upstream: one sealed frame per query,
 // base32(clientID || frame) in labels under the smart subdomain
-// (e.g. st.nitrogen.bond), TXT question, EDNS 1400. Downstream:
-// TXT answer carrying length-prefixed sealed frames (2-byte BE each),
-// as many as fit ~1100B. Handshake hello travels as frame payload
-// with clientID prefix and no session yet; server hello returns in
-// the TXT answer.
+// (e.g. st.nitrogen.bond), TXT or CAA question, EDNS 1400.
+// Downstream: answer of the same type carrying length-prefixed
+// sealed frames (2-byte BE each). TXT carries them raw (~1000B);
+// CAA carries them base64 in the value (~700B payload) because the
+// CAA value is text and some resolvers mangle raw binary there.
+// Handshake hello travels as frame payload with clientID prefix
+// and no session yet; server hello returns in the answer.
 
 var b32 = base32.StdEncoding.WithPadding(base32.NoPadding)
 
 const MaxDownstreamPayload = 1000
+
+// MaxDownstreamPayloadCAA is the pre-base64 payload budget for CAA
+// answers (base64 inflates by 4/3, plus CAA tag overhead).
+const MaxDownstreamPayloadCAA = 700
+
+// RecordType resolves a smart-transport record name ("txt"/"caa").
+func RecordType(record string) (uint16, error) {
+	switch strings.ToLower(strings.TrimSpace(record)) {
+	case "", "txt":
+		return dns.RRTypeTXT, nil
+	case "caa":
+		return dns.RRTypeCAA, nil
+	}
+	return 0, fmt.Errorf("smarttransport: unsupported record %q (txt or caa)", record)
+}
+
+func downstreamBudget(qtype uint16) int {
+	if qtype == dns.RRTypeCAA {
+		return MaxDownstreamPayloadCAA
+	}
+	return MaxDownstreamPayload
+}
+
+func encodeAnswerData(qtype uint16, payload []byte) []byte {
+	if qtype == dns.RRTypeCAA {
+		return dns.EncodeRDataCAA([]byte(base64.StdEncoding.EncodeToString(payload)))
+	}
+	return dns.EncodeRDataTXT(payload)
+}
+
+func decodeAnswerData(qtype uint16, data []byte) ([]byte, error) {
+	if qtype == dns.RRTypeCAA {
+		v, err := dns.DecodeRDataCAA(data)
+		if err != nil {
+			return nil, err
+		}
+		return base64.StdEncoding.DecodeString(strings.TrimSpace(string(v)))
+	}
+	return dns.DecodeRDataTXT(data)
+}
 
 func encodeQueryName(clientID, frame []byte, domain dns.Name) (dns.Name, error) {
 	raw := append(append([]byte{}, clientID...), frame...)
@@ -95,6 +139,7 @@ type DNSClient struct {
 	ep        *Endpoint
 	hello     *ClientHello
 	domain    dns.Name
+	qtype     uint16
 	resolver  string
 	conn      *net.UDPConn
 	roundTrip func(wire []byte) []byte // test/in-memory transport
@@ -104,6 +149,16 @@ type DNSClient struct {
 // NewDNSClientWithRoundTrip is NewDNSClient over an in-memory DNS
 // round-trip (tests, embedded dispatcher).
 func NewDNSClientWithRoundTrip(domain string, serverPub []byte, qps float64, rt func(wire []byte) []byte) (*DNSClient, error) {
+	return NewDNSClientWithRoundTripRecord(domain, serverPub, qps, "txt", rt)
+}
+
+// NewDNSClientWithRoundTripRecord is NewDNSClientWithRoundTrip with
+// an explicit record type ("txt" or "caa").
+func NewDNSClientWithRoundTripRecord(domain string, serverPub []byte, qps float64, record string, rt func(wire []byte) []byte) (*DNSClient, error) {
+	qtype, err := RecordType(record)
+	if err != nil {
+		return nil, err
+	}
 	dn, err := dns.ParseName(domain)
 	if err != nil {
 		return nil, err
@@ -120,7 +175,7 @@ func NewDNSClientWithRoundTrip(domain string, serverPub []byte, qps float64, rt 
 	if err != nil {
 		return nil, err
 	}
-	c := &DNSClient{ep: ep, hello: hello, domain: dn, roundTrip: rt}
+	c := &DNSClient{ep: ep, hello: hello, domain: dn, qtype: qtype, roundTrip: rt}
 	resp, err := c.query(hello.Marshal())
 	if err != nil {
 		return nil, err
@@ -136,6 +191,16 @@ func NewDNSClientWithRoundTrip(domain string, serverPub []byte, qps float64, rt 
 }
 
 func NewDNSClient(domain, resolver string, serverPub []byte, qps float64) (*DNSClient, error) {
+	return NewDNSClientRecord(domain, resolver, serverPub, qps, "txt")
+}
+
+// NewDNSClientRecord is NewDNSClient with an explicit record type
+// ("txt" or "caa"); handshake runs before returning.
+func NewDNSClientRecord(domain, resolver string, serverPub []byte, qps float64, record string) (*DNSClient, error) {
+	qtype, err := RecordType(record)
+	if err != nil {
+		return nil, err
+	}
 	dn, err := dns.ParseName(domain)
 	if err != nil {
 		return nil, err
@@ -160,7 +225,7 @@ func NewDNSClient(domain, resolver string, serverPub []byte, qps float64) (*DNSC
 	if err != nil {
 		return nil, err
 	}
-	c := &DNSClient{ep: ep, hello: hello, domain: dn, resolver: resolver, conn: conn}
+	c := &DNSClient{ep: ep, hello: hello, domain: dn, qtype: qtype, resolver: resolver, conn: conn}
 	// Handshake: hello frame, verify sealed server hello.
 	resp, err := c.query(hello.Marshal())
 	if err != nil {
@@ -195,7 +260,12 @@ func (c *DNSClient) query(frame []byte) ([]byte, error) {
 		ID:    binary.BigEndian.Uint16(idb[:]),
 		Flags: 0x0100,
 		Question: []dns.Question{
-			{Name: name, Type: dns.RRTypeTXT, Class: dns.ClassIN},
+			{Name: name, Type: c.qtype, Class: dns.ClassIN},
+		},
+		// EDNS(0) 1400: without it resolvers cap/truncate answers
+		// at 512B and downstream frames never arrive.
+		Additional: []dns.RR{
+			{Name: dns.Name{}, Type: dns.RRTypeOPT, Class: 1400, TTL: 0, Data: []byte{}},
 		},
 	}
 	wire, err := msg.WireFormat()
@@ -224,10 +294,12 @@ func (c *DNSClient) query(frame []byte) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	if len(resp.Answer) == 0 {
-		return nil, nil
+	for _, ans := range resp.Answer {
+		if ans.Type == c.qtype {
+			return decodeAnswerData(c.qtype, ans.Data)
+		}
 	}
-	return dns.DecodeRDataTXT(resp.Answer[0].Data)
+	return nil, nil
 }
 
 // Run is the query pump: send queued frames, poll when downstream is
@@ -317,7 +389,7 @@ func (s *DNSServer) HandleQuery(wire []byte) []byte {
 		}
 		ep.HandleWire(frame)
 		// Drain downstream frames fitting the response budget.
-		budget := MaxDownstreamPayload
+		budget := downstreamBudget(q.Type)
 		for budget > 64 {
 			next := ep.NextOutbound()
 			if next == nil {
@@ -327,7 +399,7 @@ func (s *DNSServer) HandleQuery(wire []byte) []byte {
 			budget -= len(next) + 2
 		}
 	}
-	return s.respond(&msg, q, packFrames(downstream, MaxDownstreamPayload))
+	return s.respond(&msg, q, packFrames(downstream, downstreamBudget(q.Type)))
 }
 
 func (s *DNSServer) handleHello(clientID [ClientIDSize]byte, eph [32]byte) [][]byte {
@@ -347,6 +419,7 @@ func (s *DNSServer) handleHello(clientID [ClientIDSize]byte, eph [32]byte) [][]b
 		}
 		ep.OnNewStream = func(st *Stream) { s.serveStream(st) }
 		s.sessions[string(clientID[:])] = ep
+		log.Printf("smarttransport: handshake ok, session %x (%d active)", clientID[:4], len(s.sessions))
 		hello, err := SealServerHello(key)
 		if err != nil {
 			return nil
@@ -365,9 +438,19 @@ func (s *DNSServer) respond(req *dns.Message, q dns.Question, payload []byte) []
 	}
 	if payload != nil {
 		resp.Answer = []dns.RR{{
-			Name: q.Name, Type: dns.RRTypeTXT, Class: dns.ClassIN, TTL: 0,
-			Data: dns.EncodeRDataTXT(payload),
+			Name: q.Name, Type: q.Type, Class: dns.ClassIN, TTL: 0,
+			Data: encodeAnswerData(q.Type, payload),
 		}}
+	}
+	// Echo EDNS OPT when the requester sent one (resolver expects it
+	// before passing >512B answers through).
+	for _, rr := range req.Additional {
+		if rr.Type == dns.RRTypeOPT {
+			resp.Additional = []dns.RR{
+				{Name: dns.Name{}, Type: dns.RRTypeOPT, Class: 1400, TTL: 0, Data: []byte{}},
+			}
+			break
+		}
 	}
 	wire, err := resp.WireFormat()
 	if err != nil {
@@ -377,7 +460,7 @@ func (s *DNSServer) respond(req *dns.Message, q dns.Question, payload []byte) []
 }
 
 // ServeUDP runs the DNS server socket (dispatcher forwards the smart
-// subdomain's TXT queries here; existing routes untouched).
+// subdomain's TXT/CAA queries here; existing routes untouched).
 func (s *DNSServer) ServeUDP(ctx context.Context, addr string) error {
 	pc, err := net.ListenPacket("udp", addr)
 	if err != nil {

@@ -138,6 +138,7 @@ type config struct {
 	socksAddr      string
 	connectTimeout time.Duration
 	smartTransport bool
+	smartRecord    string // "txt" (default) or "caa"
 }
 
 // rawConfig mirrors the JSON accepted by Start. Unknown fields are ignored
@@ -156,6 +157,7 @@ type rawConfig struct {
 	RPS                   float64  `json:"rps"`            // per-resolver DNS query pacing
 	SharedRPS             float64  `json:"sharedRps"`      // total DNS query pacing across striped transports
 	SmartTransport        bool     `json:"smartTransport"` // experimental, default off
+	SmartRecord           string   `json:"smartRecord"`    // "txt" (default) or "caa"
 }
 
 // parseConfig validates and normalizes the JSON config. It performs no
@@ -281,6 +283,24 @@ func parseConfig(configJSON string) (config, error) {
 	}
 	cfg.sharedRps = raw.SharedRPS
 	cfg.smartTransport = raw.SmartTransport
+	cfg.smartRecord = strings.ToLower(strings.TrimSpace(raw.SmartRecord))
+	if cfg.smartRecord == "" {
+		// Convenience: a profile whose selected records are CAA-only
+		// tests smart transport over CAA without a separate setting.
+		hasTXT, hasCAA := false, false
+		for _, rt := range cfg.recordTypes {
+			hasTXT = hasTXT || rt == "txt"
+			hasCAA = hasCAA || rt == "caa"
+		}
+		if hasCAA && !hasTXT {
+			cfg.smartRecord = "caa"
+		} else {
+			cfg.smartRecord = "txt"
+		}
+	}
+	if cfg.smartRecord != "txt" && cfg.smartRecord != "caa" {
+		return config{}, fmt.Errorf("smartRecord must be txt or caa")
+	}
 
 	return cfg, nil
 }
@@ -651,6 +671,9 @@ func run(ctx context.Context, cfg config, cb Callback, done chan struct{}, gen i
 		} else {
 			report(cb, StateConnecting,
 				fmt.Sprintf("Smart transport failed (%v), falling back to legacy…", err), "")
+			// A profile manually set to st.* must fall back on the
+			// legacy subdomain, not hang against the smart server.
+			cfg.domain = legacyDomain(cfg.domain)
 		}
 	}
 

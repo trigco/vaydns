@@ -171,3 +171,41 @@ func BenchmarkSealOpen(b *testing.B) {
 		}
 	}
 }
+
+func TestUpstreamChunk(t *testing.T) {
+	if got := upstreamChunk("st.nitrogen.bond"); got != 113 {
+		t.Fatalf("chunk=%d want 113", got)
+	}
+	if got := upstreamChunk("st.example.com"); got <= 113 {
+		t.Fatalf("shorter domain chunk=%d want >113", got)
+	}
+}
+
+func TestNonceTypeSeparation(t *testing.T) {
+	key := make([]byte, 32)
+	c, _ := NewCodec(key, false)
+	data := c.Seal(Frame{Type: TypeData, Seq: 0x800000, Payload: []byte("x")})
+	poll := c.Seal(Frame{Type: TypePoll, Seq: 0x800000, Payload: []byte("x")})
+	if string(data) == string(poll) {
+		t.Fatal("data/poll same seq must not share nonce/ciphertext")
+	}
+}
+
+func TestFECTailFlush(t *testing.T) {
+	key := make([]byte, 32)
+	codec, _ := NewCodec(key, true)
+	s := NewSender(codec, nil, 8, NewReceiver())
+	s.Queue(1, PriorityNormal, []byte("hello"))
+	if s.Next() == nil {
+		t.Fatal("data frame expected")
+	}
+	if s.Next() != nil {
+		t.Fatal("parity must wait for idle gap")
+	}
+	s.fecAt = s.fecAt.Add(-time.Second)
+	// Next triggers flush into pending; following Next returns parity.
+	s.Next()
+	if s.Next() == nil {
+		t.Fatal("tail parity expected after idle gap")
+	}
+}

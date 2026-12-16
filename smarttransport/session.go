@@ -75,6 +75,9 @@ type Sender struct {
 	pending [][]byte    // sealed parity waiting for pacing budget
 	unacked map[uint32]unackedFrame
 	resendQ [][]byte
+	srtt    time.Duration // measured ACK round-trip (first tries only)
+	slots   int           // priority scheduler slot counter (per sender)
+	fecAt   time.Time     // last data frame added to FEC group
 }
 
 type unackedFrame struct {
@@ -83,8 +86,26 @@ type unackedFrame struct {
 	tries  int
 }
 
-// RetransmitAfter is the RTO for frames FEC could not recover.
+// RetransmitAfter is the initial RTO for frames FEC could not recover,
+// before any RTT measurement. Once ACKs arrive the RTO adapts to the
+// measured resolver RTT (clamped), with per-try exponential backoff so
+// a lossy path is not flooded with duplicates — the duplicate waste
+// that capped the legacy engine.
 const RetransmitAfter = 1200 * time.Millisecond
+
+func (s *Sender) rtoLocked() time.Duration {
+	if s.srtt == 0 {
+		return RetransmitAfter
+	}
+	rto := s.srtt*3/2 + 100*time.Millisecond
+	if rto < 500*time.Millisecond {
+		rto = 500 * time.Millisecond
+	}
+	if rto > 2500*time.Millisecond {
+		rto = 2500 * time.Millisecond
+	}
+	return rto
+}
 
 func NewSender(codec *Codec, pacer *Pacer, fecGroup int, recv *Receiver) *Sender {
 	s := &Sender{codec: codec, pacer: pacer, recv: recv, unacked: map[uint32]unackedFrame{}}
@@ -125,6 +146,19 @@ func (s *Sender) Next() []byte {
 	}
 	q := s.popLocked()
 	if q == nil {
+		// FEC tail flush: a burst ending mid-group would otherwise
+		// leave its last frames without parity until more data
+		// arrives; flush after a short idle gap.
+		if s.fec != nil && len(s.fec.members) > 0 && time.Since(s.fecAt) > 200*time.Millisecond {
+			if parity := s.fec.flush(); parity != nil {
+				parity.Seq = s.seq
+				s.seq++
+				if s.recv != nil {
+					parity.Ack, parity.Sack = s.recv.AckState()
+				}
+				s.pending = append(s.pending, s.codec.Seal(*parity))
+			}
+		}
 		return nil
 	}
 	if s.pacer != nil && !s.pacer.Allow() {
@@ -143,6 +177,7 @@ func (s *Sender) Next() []byte {
 		f.Ack, f.Sack = s.recv.AckState()
 	}
 	if s.fec != nil {
+		s.fecAt = time.Now()
 		if parity := s.fec.add(f); parity != nil {
 			parity.Seq = s.seq
 			s.seq++
@@ -165,10 +200,20 @@ func (s *Sender) OnAck(ack uint16, sack uint8) {
 	if ack == 0xFFFF && len(s.unacked) > 0 {
 		// sentinel or real 0xFFFF; only prune if a seq wraps there
 	}
-	for seq := range s.unacked {
+	now := time.Now()
+	for seq, u := range s.unacked {
+		_ = u
 		// cumulative: seq <= ack in low-16 space, within window
 		diff := int32(uint16(seq) - ack)
 		if diff <= 0 && diff > -32768 {
+			if u.tries == 0 {
+				rtt := now.Sub(u.sentAt)
+				if s.srtt == 0 {
+					s.srtt = rtt
+				} else {
+					s.srtt = s.srtt*7/8 + rtt/8
+				}
+			}
 			delete(s.unacked, seq)
 			continue
 		}
@@ -187,8 +232,13 @@ func (s *Sender) QueueRetransmits(now time.Time) int {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	n := 0
+	rto := s.rtoLocked()
 	for seq, u := range s.unacked {
-		if now.Sub(u.sentAt) >= RetransmitAfter {
+		wait := rto << min(u.tries, 2)
+		if wait > 4*time.Second {
+			wait = 4 * time.Second
+		}
+		if now.Sub(u.sentAt) >= wait {
 			s.resendQ = append(s.resendQ, u.wire)
 			u.sentAt = now
 			u.tries++
@@ -215,12 +265,10 @@ func (s *Sender) Queued() int {
 	return n
 }
 
-var slotCounter int
-
 func (s *Sender) popLocked() *queued {
-	slotCounter++
+	s.slots++
 	order := []Priority{PriorityHigh, PriorityNormal, PriorityBulk}
-	if slotCounter%8 == 0 {
+	if s.slots%8 == 0 {
 		order = []Priority{PriorityBulk, PriorityHigh, PriorityNormal}
 	}
 	for _, p := range order {
@@ -294,6 +342,9 @@ func (r *Receiver) Accept(f Frame) []Frame {
 	}
 	if _, dup := r.buffered[f.Seq]; dup {
 		return nil
+	}
+	if f.Seq > r.next+4096 {
+		return nil // gap too large; retransmit will recover it later
 	}
 	r.buffered[f.Seq] = f
 	r.seen[f.Seq] = f.Payload

@@ -24,6 +24,7 @@ type Endpoint struct {
 	// OnNewStream (server side) is called for a stream opened by peer.
 	OnNewStream func(*Stream)
 	closed      bool
+	chunk       int // default Write chunk (upstream query payload)
 }
 
 func NewEndpoint(key []byte, serverSide bool, qps float64) (*Endpoint, error) {
@@ -43,7 +44,7 @@ func NewEndpoint(key []byte, serverSide bool, qps float64) (*Endpoint, error) {
 	return &Endpoint{
 		codec: codec, recv: recv,
 		sender:  NewSender(codec, pacer, fecGroup, recv),
-		streams: map[uint8]*Stream{}, nextID: 1,
+		streams: map[uint8]*Stream{}, nextID: 1, chunk: 100,
 	}, nil
 }
 
@@ -97,6 +98,33 @@ func (e *Endpoint) OpenStream() (*Stream, error) {
 	return nil, errors.New("smarttransport: no free stream")
 }
 
+// SetChunk sets the default stream Write chunk size. The client sets
+// it from the query-name capacity of its domain (see DNSClient).
+func (e *Endpoint) SetChunk(n int) {
+	if n >= 64 {
+		e.chunk = n
+	}
+}
+
+// Close marks the endpoint dead and fins all streams (server session
+// expiry); blocked readers/writers wake up.
+func (e *Endpoint) Close() {
+	e.mu.Lock()
+	e.closed = true
+	streams := make([]*Stream, 0, len(e.streams))
+	for _, st := range e.streams {
+		streams = append(streams, st)
+	}
+	e.streams = map[uint8]*Stream{}
+	e.mu.Unlock()
+	for _, st := range streams {
+		st.mu.Lock()
+		st.fin = true
+		st.cond.Broadcast()
+		st.mu.Unlock()
+	}
+}
+
 func (e *Endpoint) removeStream(id uint8) {
 	e.mu.Lock()
 	delete(e.streams, id)
@@ -121,12 +149,13 @@ type Stream struct {
 	ep *Endpoint
 	ID uint8
 
-	mu     sync.Mutex
-	cond   *sync.Cond
-	buf    []byte
-	fin    bool
-	closed bool
-	prio   Priority
+	mu      sync.Mutex
+	cond    *sync.Cond
+	buf     []byte
+	fin     bool
+	closed  bool
+	prio    Priority
+	written int64
 }
 
 func newStream(ep *Endpoint, id uint8) *Stream {
@@ -161,15 +190,34 @@ func (s *Stream) Read(p []byte) (int, error) {
 	return n, nil
 }
 
-// Write chunks into upstream-sized payloads (caller sets chunk via
-// WriteChunked; default 100B fits one query after overhead).
-func (s *Stream) Write(p []byte) (int, error) { return s.WriteChunked(p, 100) }
+// Write chunks into upstream-sized payloads (endpoint chunk, sized to
+// the query-name capacity; 100B default).
+func (s *Stream) Write(p []byte) (int, error) { return s.WriteChunked(p, s.ep.chunk) }
 
 func (s *Stream) WriteChunked(p []byte, chunk int) (int, error) {
 	if chunk <= 0 {
 		chunk = 100
 	}
 	total := len(p)
+	// Backpressure: cap queued frames so a fast exit cannot balloon
+	// memory / bufferbloat latency ahead of the qps budget.
+	for s.ep.sender.Queued() > 2048 && !s.ep.closed {
+		time.Sleep(5 * time.Millisecond)
+	}
+	// Priority heuristic: a stream's first bytes (request, poster,
+	// thumbnail) go high; bulk transfers demote themselves.
+	s.mu.Lock()
+	s.written += int64(total)
+	w := s.written
+	s.mu.Unlock()
+	switch {
+	case w <= 32*1024:
+		s.prio = PriorityHigh
+	case w > 1024*1024:
+		s.prio = PriorityBulk
+	default:
+		s.prio = PriorityNormal
+	}
 	for len(p) > 0 {
 		n := chunk
 		if n > len(p) {

@@ -13,6 +13,7 @@ import (
 	"net"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/net2share/vaydns/dns"
@@ -134,6 +135,24 @@ func unpackFrames(p []byte) [][]byte {
 	return out
 }
 
+// upstreamChunk is the largest stream payload that fits one query
+// name for this domain: QNAME text budget 253, minus domain and label
+// dots, base32 5/8 density, minus clientID and frame overhead.
+// st.nitrogen.bond -> 113B (vs the old fixed 100B, +13% upstream).
+func upstreamChunk(domain string) int {
+	enc := 253 - len(domain) - 1
+	enc -= enc / 63 // label dots
+	raw := enc * 5 / 8
+	payload := raw - ClientIDSize - Overhead
+	if payload > 160 {
+		payload = 160
+	}
+	if payload < 64 {
+		payload = 64
+	}
+	return payload
+}
+
 // DNSClient drives one session over UDP DNS to a resolver.
 type DNSClient struct {
 	ep        *Endpoint
@@ -175,6 +194,7 @@ func NewDNSClientWithRoundTripRecord(domain string, serverPub []byte, qps float6
 	if err != nil {
 		return nil, err
 	}
+	ep.SetChunk(upstreamChunk(domain))
 	c := &DNSClient{ep: ep, hello: hello, domain: dn, qtype: qtype, roundTrip: rt}
 	resp, err := c.query(hello.Marshal())
 	if err != nil {
@@ -217,6 +237,7 @@ func NewDNSClientRecord(domain, resolver string, serverPub []byte, qps float64, 
 	if err != nil {
 		return nil, err
 	}
+	ep.SetChunk(upstreamChunk(domain))
 	raddr, err := net.ResolveUDPAddr("udp", resolver)
 	if err != nil {
 		return nil, err
@@ -226,30 +247,45 @@ func NewDNSClientRecord(domain, resolver string, serverPub []byte, qps float64, 
 		return nil, err
 	}
 	c := &DNSClient{ep: ep, hello: hello, domain: dn, qtype: qtype, resolver: resolver, conn: conn}
-	// Handshake: hello frame, verify sealed server hello.
-	resp, err := c.query(hello.Marshal())
-	if err != nil {
-		conn.Close()
-		return nil, fmt.Errorf("smarttransport handshake: %w", err)
+	// Handshake: hello frame, verify sealed server hello. Retry a
+	// lost hello a few times (server re-seals for a known ephemeral)
+	// instead of failing over on a single dropped query.
+	var lastErr error
+	for attempt := 0; attempt < 3; attempt++ {
+		resp, err := c.queryTimeout(hello.Marshal(), 2*time.Second)
+		if err != nil {
+			lastErr = err
+			continue
+		}
+		frames := unpackFrames(resp)
+		if len(frames) == 0 {
+			lastErr = errors.New("empty response (server not reachable / subdomain not routed)")
+			continue
+		}
+		if err := VerifyServerHello(key, frames[0]); err != nil {
+			lastErr = err
+			continue
+		}
+		return c, nil
 	}
-	frames := unpackFrames(resp)
-	if len(frames) == 0 {
-		conn.Close()
-		return nil, errors.New("smarttransport handshake: empty response (server not reachable / subdomain not routed)")
-	}
-	if err := VerifyServerHello(key, frames[0]); err != nil {
-		conn.Close()
-		return nil, fmt.Errorf("smarttransport handshake verify: %w", err)
-	}
-	return c, nil
+	conn.Close()
+	return nil, fmt.Errorf("smarttransport handshake: %w", lastErr)
 }
 
 func (c *DNSClient) Endpoint() *Endpoint { return c.ep }
 
-// query sends one frame, returns downstream payload bytes.
+// query sends one frame on the handshake conn, returns downstream.
 func (c *DNSClient) query(frame []byte) ([]byte, error) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
+	return c.queryTimeout(frame, 4*time.Second)
+}
+
+func (c *DNSClient) queryTimeout(frame []byte, timeout time.Duration) ([]byte, error) {
+	return c.queryOn(c.conn, frame, timeout)
+}
+
+// queryOn sends one frame on conn (each pipeline worker has its own
+// UDP conn, so responses never cross) and returns downstream bytes.
+func (c *DNSClient) queryOn(conn *net.UDPConn, frame []byte, timeout time.Duration) ([]byte, error) {
 	name, err := encodeQueryName(c.hello.ClientID[:], frame, c.domain)
 	if err != nil {
 		return nil, err
@@ -274,17 +310,19 @@ func (c *DNSClient) query(frame []byte) ([]byte, error) {
 	}
 	var respWire []byte
 	if c.roundTrip != nil {
+		c.mu.Lock()
 		respWire = c.roundTrip(wire)
+		c.mu.Unlock()
 		if respWire == nil {
 			return nil, errors.New("smarttransport: no response")
 		}
 	} else {
-		c.conn.SetDeadline(time.Now().Add(4 * time.Second))
-		if _, err := c.conn.Write(wire); err != nil {
+		conn.SetDeadline(time.Now().Add(timeout))
+		if _, err := conn.Write(wire); err != nil {
 			return nil, err
 		}
 		buf := make([]byte, 4096)
-		n, err := c.conn.Read(buf)
+		n, err := conn.Read(buf)
 		if err != nil {
 			return nil, err
 		}
@@ -302,46 +340,82 @@ func (c *DNSClient) query(frame []byte) ([]byte, error) {
 	return nil, nil
 }
 
-// Run is the query pump: send queued frames, poll when downstream is
-// expected (unacked/queued/recent), feed responses to the endpoint.
+// Run is the query pump. Queries are pipelined: many workers keep
+// queries in flight concurrently (the pacer still caps total qps),
+// because one synchronous query per resolver RTT (~300ms) would cap
+// throughput at a few queries/sec regardless of the pacing budget.
+// Each response carries downstream frames, so poll queries are the
+// downstream clock; idle sessions drop to a single keepalive poll.
 func (c *DNSClient) Run(ctx context.Context) {
-	lastActivity := time.Now()
-	for {
-		select {
-		case <-ctx.Done():
-			if c.conn != nil {
-				c.conn.Close()
+	workers := 32
+	if c.roundTrip != nil {
+		workers = 1 // in-memory test transport is not concurrent
+	}
+	var lastActivity atomic.Int64
+	lastActivity.Store(time.Now().UnixNano())
+	var wg sync.WaitGroup
+	for w := 0; w < workers; w++ {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			conn := c.conn
+			if c.roundTrip == nil && id > 0 {
+				raddr, err := net.ResolveUDPAddr("udp", c.resolver)
+				if err != nil {
+					return
+				}
+				conn, err = net.DialUDP("udp", nil, raddr)
+				if err != nil {
+					return
+				}
+				defer conn.Close()
 			}
-			return
-		default:
-		}
-		frame := c.ep.NextOutbound()
-		if frame == nil {
-			if c.ep.Unacked() == 0 && time.Since(lastActivity) > 3*time.Second {
-				time.Sleep(150 * time.Millisecond)
-				// keepalive poll at low rate
-				if time.Since(lastActivity) < 5*time.Second {
+			for {
+				select {
+				case <-ctx.Done():
+					return
+				default:
+				}
+				frame := c.ep.NextOutbound()
+				if frame == nil {
+					idle := time.Since(time.Unix(0, lastActivity.Load()))
+					if c.ep.Unacked() == 0 && idle > 3*time.Second {
+						// Idle: only worker 0 keepalives (battery),
+						// the rest sleep until activity resumes.
+						if id > 0 || idle < 5*time.Second {
+							time.Sleep(200 * time.Millisecond)
+							continue
+						}
+					}
+					frame = c.ep.PollFrame()
+				}
+				resp, err := c.queryOn(conn, frame, 2500*time.Millisecond)
+				if err != nil {
+					time.Sleep(50 * time.Millisecond)
 					continue
 				}
+				frames := unpackFrames(resp)
+				if len(frames) > 0 {
+					lastActivity.Store(time.Now().UnixNano())
+				}
+				for _, f := range frames {
+					c.ep.HandleWire(f)
+				}
+				if len(frames) == 0 && c.ep.Queued() == 0 {
+					// Empty downstream: brief pause so 32 workers
+					// do not burn the whole qps budget on polls
+					// while the server has nothing to send. Data
+					// frames bypass this (Queued()>0 / NextOutbound).
+					time.Sleep(10 * time.Millisecond)
+				}
 			}
-			frame = c.ep.PollFrame()
-		}
-		resp, err := c.query(frame)
-		if err != nil {
-			time.Sleep(100 * time.Millisecond)
-			continue
-		}
-		frames := unpackFrames(resp)
-		if len(frames) > 0 {
-			lastActivity = time.Now()
-		}
-		for _, f := range frames {
-			c.ep.HandleWire(f)
-		}
-		if len(frames) == 0 && c.ep.Queued() == 0 {
-			time.Sleep(10 * time.Millisecond)
-		}
+		}(w)
 	}
+	<-ctx.Done()
+	if c.conn != nil {
+		c.conn.Close()
+	}
+	wg.Wait()
 }
 
 // DNSServer is the separate-subdomain endpoint. Sessions keyed by
@@ -351,8 +425,15 @@ type DNSServer struct {
 	serverPriv []byte
 	upstream   string // SOCKS5 exit, e.g. 127.0.0.1:1080; "" = direct dial
 	mu         sync.Mutex
-	sessions   map[string]*Endpoint
+	sessions   map[string]*serverSession
 	seenEph    map[string]time.Time
+	lastPrune  time.Time
+}
+
+type serverSession struct {
+	ep       *Endpoint
+	key      []byte
+	lastSeen time.Time
 }
 
 func NewDNSServer(domain string, serverPriv []byte, upstream string) (*DNSServer, error) {
@@ -362,7 +443,7 @@ func NewDNSServer(domain string, serverPriv []byte, upstream string) (*DNSServer
 	}
 	return &DNSServer{
 		domain: dn, serverPriv: serverPriv, upstream: upstream,
-		sessions: map[string]*Endpoint{}, seenEph: map[string]time.Time{},
+		sessions: map[string]*serverSession{}, seenEph: map[string]time.Time{},
 	}, nil
 }
 
@@ -382,11 +463,15 @@ func (s *DNSServer) HandleQuery(wire []byte) []byte {
 		downstream = s.handleHello(cid, eph)
 	} else {
 		s.mu.Lock()
-		ep := s.sessions[string(clientID)]
+		sess := s.sessions[string(clientID)]
+		if sess != nil {
+			sess.lastSeen = time.Now()
+		}
 		s.mu.Unlock()
-		if ep == nil {
+		if sess == nil {
 			return s.respond(&msg, q, nil)
 		}
+		ep := sess.ep
 		ep.HandleWire(frame)
 		// Drain downstream frames fitting the response budget.
 		budget := downstreamBudget(q.Type)
@@ -405,30 +490,57 @@ func (s *DNSServer) HandleQuery(wire []byte) []byte {
 func (s *DNSServer) handleHello(clientID [ClientIDSize]byte, eph [32]byte) [][]byte {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if t, seen := s.seenEph[string(eph[:])]; seen && time.Since(t) < 10*time.Minute {
-		// replayed hello: still answer hello for existing session
-	} else {
-		s.seenEph[string(eph[:])] = time.Now()
-		key, err := ServerSessionKey(s.serverPriv, clientID[:], eph[:])
-		if err != nil {
-			return nil
-		}
-		ep, err := NewEndpoint(key, true, 0)
-		if err != nil {
-			return nil
-		}
-		ep.OnNewStream = func(st *Stream) { s.serveStream(st) }
-		s.sessions[string(clientID[:])] = ep
-		log.Printf("smarttransport: handshake ok, session %x (%d active)", clientID[:4], len(s.sessions))
-		hello, err := SealServerHello(key)
+	s.pruneLocked()
+	if sess, ok := s.sessions[string(clientID[:])]; ok {
+		// Retried hello (lost response): re-seal with the existing
+		// session key instead of failing the handshake.
+		sess.lastSeen = time.Now()
+		hello, err := SealServerHello(sess.key)
 		if err != nil {
 			return nil
 		}
 		return [][]byte{hello}
 	}
-	// Existing session: re-seal hello with its key is not stored;
-	// return empty — client retries with fresh ephemeral on failure.
-	return nil
+	if t, seen := s.seenEph[string(eph[:])]; seen && time.Since(t) < 10*time.Minute {
+		return nil // replayed ephemeral with unknown clientID
+	}
+	s.seenEph[string(eph[:])] = time.Now()
+	key, err := ServerSessionKey(s.serverPriv, clientID[:], eph[:])
+	if err != nil {
+		return nil
+	}
+	ep, err := NewEndpoint(key, true, 0)
+	if err != nil {
+		return nil
+	}
+	ep.OnNewStream = func(st *Stream) { s.serveStream(st) }
+	s.sessions[string(clientID[:])] = &serverSession{ep: ep, key: key, lastSeen: time.Now()}
+	log.Printf("smarttransport: handshake ok, session %x (%d active)", clientID[:4], len(s.sessions))
+	hello, err := SealServerHello(key)
+	if err != nil {
+		return nil
+	}
+	return [][]byte{hello}
+}
+
+// pruneLocked expires idle sessions and old replay-cache entries so a
+// long-running server does not leak endpoints/stream goroutines.
+func (s *DNSServer) pruneLocked() {
+	if time.Since(s.lastPrune) < time.Minute {
+		return
+	}
+	s.lastPrune = time.Now()
+	for id, sess := range s.sessions {
+		if time.Since(sess.lastSeen) > 30*time.Minute {
+			sess.ep.Close()
+			delete(s.sessions, id)
+		}
+	}
+	for eph, t := range s.seenEph {
+		if time.Since(t) > 10*time.Minute {
+			delete(s.seenEph, eph)
+		}
+	}
 }
 
 func (s *DNSServer) respond(req *dns.Message, q dns.Question, payload []byte) []byte {
@@ -468,14 +580,22 @@ func (s *DNSServer) ServeUDP(ctx context.Context, addr string) error {
 	}
 	go func() { <-ctx.Done(); pc.Close() }()
 	buf := make([]byte, 4096)
+	sem := make(chan struct{}, 256)
 	for {
 		n, peer, err := pc.ReadFrom(buf)
 		if err != nil {
 			return err
 		}
-		if resp := s.HandleQuery(append([]byte{}, buf[:n]...)); resp != nil {
-			pc.WriteTo(resp, peer)
-		}
+		pkt := append([]byte{}, buf[:n]...)
+		// Concurrent handling: pipelined clients send many queries
+		// in flight; serial handling would cap qps at the server.
+		sem <- struct{}{}
+		go func() {
+			defer func() { <-sem }()
+			if resp := s.HandleQuery(pkt); resp != nil {
+				pc.WriteTo(resp, peer)
+			}
+		}()
 	}
 }
 

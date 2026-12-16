@@ -113,9 +113,13 @@ func NewCodec(key []byte, serverSide bool) (*Codec, error) {
 	return c, nil
 }
 
-func nonce(direction byte, seq uint32) []byte {
+// nonce includes the frame type: poll/handshake frames use seq ranges
+// outside the data sequence, and without the type byte a data frame
+// reaching the same seq would reuse an AEAD nonce under the same key.
+func nonce(direction byte, typ FrameType, seq uint32) []byte {
 	n := make([]byte, chacha20poly1305.NonceSize)
 	n[0] = direction
+	n[1] = byte(typ)
 	binary.BigEndian.PutUint32(n[8:], seq)
 	return n
 }
@@ -125,7 +129,7 @@ func (c *Codec) Seal(f Frame) []byte {
 	h := f.marshalHeader()
 	out := make([]byte, 0, HeaderSize+len(f.Payload)+TagSize)
 	out = append(out, h[:]...)
-	return c.aead.Seal(out, nonce(c.direction, f.Seq), f.Payload, h[:])
+	return c.aead.Seal(out, nonce(c.direction, f.Type, f.Seq), f.Payload, h[:])
 }
 
 // Open decodes and authenticates one frame from the peer direction.
@@ -134,7 +138,7 @@ func (c *Codec) Open(wire []byte) (Frame, error) {
 	if err != nil {
 		return Frame{}, err
 	}
-	pt, err := c.aead.Open(nil, nonce(c.direction^1, f.Seq), wire[HeaderSize:], wire[:HeaderSize])
+	pt, err := c.aead.Open(nil, nonce(c.direction^1, f.Type, f.Seq), wire[HeaderSize:], wire[:HeaderSize])
 	if err != nil {
 		return Frame{}, fmt.Errorf("smarttransport: authenticate: %w", err)
 	}

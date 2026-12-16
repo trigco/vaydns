@@ -1,0 +1,173 @@
+package smarttransport
+
+import (
+	"bytes"
+	"fmt"
+	"testing"
+	"time"
+)
+
+var testKey = bytes.Repeat([]byte{7}, 32)
+
+func codecs(t *testing.T) (client, server *Codec) {
+	t.Helper()
+	var err error
+	client, err = NewCodec(testKey, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	server, err = NewCodec(testKey, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return
+}
+
+func TestFrameRoundTripAndTamper(t *testing.T) {
+	client, server := codecs(t)
+	f := Frame{Type: TypeData, Flags: FlagPriorityHigh, StreamID: 9, Seq: 0xABCDE, Ack: 41, Sack: 0b101, Payload: []byte("hello tunnel")}
+	wire := client.Seal(f)
+	if len(wire) != HeaderSize+len(f.Payload)+TagSize {
+		t.Fatalf("wire size %d", len(wire))
+	}
+	got, err := server.Open(wire)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.StreamID != 9 || got.Seq != 0xABCDE || got.Ack != 41 || got.Sack != 0b101 || string(got.Payload) != "hello tunnel" {
+		t.Fatalf("mismatch %+v", got)
+	}
+	wire[1] ^= 1 // tamper header (additional data)
+	if _, err := server.Open(wire); err == nil {
+		t.Fatal("tampered header accepted")
+	}
+}
+
+func TestFECRecoversSingleLoss(t *testing.T) {
+	_, server := codecs(t)
+	client, _ := codecs(t)
+	recv := NewReceiver()
+	sender := NewSender(server, nil, DefaultGroupSize, nil)
+	for i := 0; i < DefaultGroupSize; i++ {
+		sender.Queue(3, PriorityNormal, []byte(fmt.Sprintf("packet-%d-payload", i)))
+	}
+	var wires [][]byte
+	for {
+		w := sender.Next()
+		if w == nil {
+			break
+		}
+		wires = append(wires, w)
+	}
+	if len(wires) != DefaultGroupSize+1 {
+		t.Fatalf("expected data+parity, got %d", len(wires))
+	}
+	var delivered []Frame
+	for i, w := range wires {
+		if i == 5 {
+			continue // drop one data packet
+		}
+		f, err := client.Open(w)
+		if err != nil {
+			t.Fatal(err)
+		}
+		delivered = append(delivered, recv.Accept(f)...)
+	}
+	if len(delivered) != DefaultGroupSize {
+		t.Fatalf("delivered %d of %d", len(delivered), DefaultGroupSize)
+	}
+	for i, f := range delivered {
+		if f.StreamID != 3 || string(f.Payload) != fmt.Sprintf("packet-%d-payload", i) {
+			t.Fatalf("frame %d = stream %d %q", i, f.StreamID, f.Payload)
+		}
+	}
+}
+
+func TestReorderDuplicateAndAckSack(t *testing.T) {
+	recv := NewReceiver()
+	if out := recv.Accept(Frame{Type: TypeData, StreamID: 1, Seq: 1, Payload: []byte("b")}); len(out) != 0 {
+		t.Fatal("out-of-order delivered early")
+	}
+	ack, sack := recv.AckState()
+	if ack != 0xFFFF || sack&1 == 0 {
+		t.Fatalf("ack=%x sack=%b", ack, sack)
+	}
+	out := recv.Accept(Frame{Type: TypeData, StreamID: 1, Seq: 0, Payload: []byte("a")})
+	if len(out) != 2 || string(out[0].Payload) != "a" || string(out[1].Payload) != "b" {
+		t.Fatalf("delivered %+v", out)
+	}
+	if out := recv.Accept(Frame{Type: TypeData, StreamID: 1, Seq: 0, Payload: []byte("a")}); len(out) != 0 {
+		t.Fatal("duplicate delivered")
+	}
+	ack, _ = recv.AckState()
+	if ack != 1 {
+		t.Fatalf("ack=%d want 1", ack)
+	}
+}
+
+func TestPriorityScheduler(t *testing.T) {
+	client, _ := codecs(t)
+	sender := NewSender(client, nil, 0, nil)
+	for i := 0; i < 4; i++ {
+		sender.Queue(2, PriorityBulk, []byte("bulk"))
+	}
+	sender.Queue(1, PriorityHigh, []byte("poster"))
+	first := sender.Next()
+	_, server := codecs(t)
+	f, err := server.Open(first)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(f.Payload) != "poster" {
+		t.Fatalf("first frame %q, want high priority", f.Payload)
+	}
+}
+
+func TestPacerBudget(t *testing.T) {
+	p := NewPacer(100) // burst 10
+	now := time.Now()
+	p.now = func() time.Time { return now }
+	p.last = now
+	allowed := 0
+	for i := 0; i < 50; i++ {
+		if p.Allow() {
+			allowed++
+		}
+	}
+	if allowed != 10 {
+		t.Fatalf("burst allowed %d want 10", allowed)
+	}
+	now = now.Add(time.Second)
+	if !p.Allow() {
+		t.Fatal("no refill after 1s")
+	}
+}
+
+func TestOverheadGain(t *testing.T) {
+	upLegacy := PayloadPerQuery(145, LegacyOverhead)
+	upSmart := PayloadPerQuery(145, Overhead)
+	if upSmart <= upLegacy {
+		t.Fatalf("upstream smart %d legacy %d", upSmart, upLegacy)
+	}
+	downLegacy := EffectiveDownstream(1100, true)
+	downSmart := EffectiveDownstream(1100, false)
+	t.Logf("upstream payload/query legacy=%d smart=%d (+%.0f%%)", upLegacy, upSmart, 100*(float64(upSmart)/float64(upLegacy)-1))
+	t.Logf("downstream effective/query legacy=%.0f smart=%.0f (%.2fx)", downLegacy, downSmart, downSmart/downLegacy)
+	if downSmart/downLegacy < 1.4 {
+		t.Fatalf("downstream gain %.2fx below model", downSmart/downLegacy)
+	}
+}
+
+func BenchmarkSealOpen(b *testing.B) {
+	client, _ := NewCodec(testKey, false)
+	server, _ := NewCodec(testKey, true)
+	payload := bytes.Repeat([]byte{1}, 1000)
+	b.SetBytes(int64(len(payload)))
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		wire := client.Seal(Frame{Type: TypeData, StreamID: 1, Seq: uint32(i), Payload: payload})
+		if _, err := server.Open(wire); err != nil {
+			b.Fatal(err)
+		}
+	}
+}

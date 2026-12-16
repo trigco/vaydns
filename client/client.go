@@ -707,7 +707,8 @@ func (t *Tunnel) InitiateSmuxSession() error {
 	smuxConfig.Version = 2
 	smuxConfig.KeepAliveInterval = t.KeepAlive
 	smuxConfig.KeepAliveTimeout = t.IdleTimeout
-	smuxConfig.MaxStreamBuffer = 1 * 1024 * 1024
+	smuxConfig.MaxStreamBuffer = 4 * 1024 * 1024
+	smuxConfig.MaxReceiveBuffer = 8 * 1024 * 1024
 	sess, err := smux.Client(t.noiseChannel, smuxConfig)
 	if err != nil {
 		return fmt.Errorf("opening smux session: %v", err)
@@ -1103,7 +1104,8 @@ func (t *Tunnel) createSession(ctx context.Context, mtu int) (*kcp.UDPSession, *
 	smuxConfig.Version = 2
 	smuxConfig.KeepAliveInterval = t.KeepAlive
 	smuxConfig.KeepAliveTimeout = t.IdleTimeout
-	smuxConfig.MaxStreamBuffer = 1 * 1024 * 1024
+	smuxConfig.MaxStreamBuffer = 4 * 1024 * 1024
+	smuxConfig.MaxReceiveBuffer = 8 * 1024 * 1024
 	sess, err := smux.Client(rw, smuxConfig)
 	if err != nil {
 		conn.Close()

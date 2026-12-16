@@ -498,7 +498,7 @@ var errMTUStepDown = errors.New("connected but no downstream data")
 
 // mtuLevels are tried in order in adaptive mode: some resolvers pass
 // 1400-byte DNS responses, others only 1000 or 512.
-var mtuLevels = []int{1400, 1232, 1000, 512}
+var mtuLevels = []int{1500, 1400, 1232, 1000, 512}
 
 // mtuLevelsFor returns the step-down ladder for a config MTU. A fixed
 // MTU is a cap, not a pin: levels at or below it remain available for

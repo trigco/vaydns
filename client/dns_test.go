@@ -76,8 +76,8 @@ func TestRateLimiter(t *testing.T) {
 		t.Fatal("expected non-nil rate limiter")
 	}
 
-	// Burst capacity is rate/10 = 10 tokens: first 10 are instant,
-	// the next 40 refill at 100/s and take ~400ms. (Previously
+	// Burst capacity is rate/4 = 25 tokens: first 10 instant,
+	// next 40: 15 burst + 25 refill at 100/s ~= 250ms. (Previously
 	// capacity == rate let short transfers flood at full burst.)
 	start := time.Now()
 	for i := 0; i < 10; i++ {
@@ -90,8 +90,8 @@ func TestRateLimiter(t *testing.T) {
 	for i := 0; i < 40; i++ {
 		rl.Wait()
 	}
-	if elapsed := time.Since(start); elapsed < 300*time.Millisecond {
-		t.Errorf("40 tokens at 100 rps took %v, expected >= ~400ms (pacing must engage)", elapsed)
+	if elapsed := time.Since(start); elapsed < 180*time.Millisecond {
+		t.Errorf("40 tokens at 100 rps took %v, expected >= ~250ms (pacing must engage)", elapsed)
 	}
 }
 

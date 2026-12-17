@@ -31,7 +31,7 @@ import (
 
 var b32 = base32.StdEncoding.WithPadding(base32.NoPadding)
 
-const MaxDownstreamPayload = 850 // wire answer incl. long question stays <~1232: 1000B answers fragmented/dropped on carrier+public paths
+const MaxDownstreamPayload = 950 // wire answer incl. long question stays <~1232: 1000B answers fragmented/dropped on carrier+public paths
 
 // MaxDownstreamPayloadCAA is the pre-base64 payload budget for CAA
 // answers (base64 inflates by 4/3, plus CAA tag overhead).
@@ -212,14 +212,15 @@ func upstreamChunk(domain string) int {
 
 // DNSClient drives one session over UDP DNS to a resolver.
 type DNSClient struct {
-	ep        *Endpoint
-	hello     *ClientHello
-	domain    dns.Name
-	qtype     uint16
-	resolver  string
-	conn      *net.UDPConn
-	roundTrip func(wire []byte) []byte // test/in-memory transport
-	mu        sync.Mutex
+	ep           *Endpoint
+	hello        *ClientHello
+	domain       dns.Name
+	qtype        uint16
+	resolver     string
+	conn         *net.UDPConn
+	roundTrip    func(wire []byte) []byte // test/in-memory transport
+	rtConcurrent bool                     // roundTrip safe for concurrent workers (harness)
+	mu           sync.Mutex
 }
 
 // NewDNSClientWithRoundTrip is NewDNSClient over an in-memory DNS
@@ -367,9 +368,13 @@ func (c *DNSClient) queryOn(conn *net.UDPConn, frame []byte, timeout time.Durati
 	}
 	var respWire []byte
 	if c.roundTrip != nil {
-		c.mu.Lock()
-		respWire = c.roundTrip(wire)
-		c.mu.Unlock()
+		if c.rtConcurrent {
+			respWire = c.roundTrip(wire)
+		} else {
+			c.mu.Lock()
+			respWire = c.roundTrip(wire)
+			c.mu.Unlock()
+		}
 		if respWire == nil {
 			return nil, errors.New("smarttransport: no response")
 		}
@@ -404,8 +409,12 @@ func (c *DNSClient) queryOn(conn *net.UDPConn, frame []byte, timeout time.Durati
 // Each response carries downstream frames, so poll queries are the
 // downstream clock; idle sessions drop to a single keepalive poll.
 func (c *DNSClient) Run(ctx context.Context) {
-	workers := 32
-	if c.roundTrip != nil {
+	// In-flight queries = workers; throughput ceiling is
+	// workers/RTT. Legacy uses 100 UDP workers; 32 at 300ms RTT
+	// capped Smart at ~100 qps (~35-70KB/s observed) regardless
+	// of the 1000 qps pacer. 128 workers, pacer still caps total.
+	workers := 128
+	if c.roundTrip != nil && !c.rtConcurrent {
 		workers = 1 // in-memory test transport is not concurrent
 	}
 	var lastActivity atomic.Int64
@@ -425,16 +434,21 @@ func (c *DNSClient) Run(ctx context.Context) {
 				ok, err := qOK.Swap(0), qErr.Swap(0)
 				cur := c.ep.sender.pacer.QPS()
 				switch {
-				case err > 10 && err*4 > ok:
-					// Resolver/carrier dropping: halve (floor 150).
-					c.ep.sender.pacer.SetQPS(max(cur/2, 150))
+				case err > 20 && err > ok:
+					// Majority dropping: back off gently. The old
+					// err*4>ok halving collapsed pacing to the 150
+					// floor on ordinary lossy carrier paths (20%
+					// timeouts is normal there), throttling Smart
+					// to a fraction of legacy speed.
+					c.ep.sender.pacer.SetQPS(max(cur*0.7, 250))
 				case ok > 50 && cur < maxQPS:
-					c.ep.sender.pacer.SetQPS(min(cur*1.15, maxQPS))
+					c.ep.sender.pacer.SetQPS(min(cur*1.25, maxQPS))
 				}
 			}
 		}()
 	}
 	var lastPoll atomic.Int64
+	var lastDownstream atomic.Int64 // last response carrying data frames
 	var wg sync.WaitGroup
 	for w := 0; w < workers; w++ {
 		wg.Add(1)
@@ -474,9 +488,16 @@ func (c *DNSClient) Run(ctx context.Context) {
 					// pushing total qps past the carrier cap and
 					// getting the session throttled. Polls now draw
 					// from the same budget as data.
+					// Download case: no upstream data queued, so
+					// Unacked/Queued are 0 and the old 50ms gate
+					// capped polls at 20/s = ~14-17KB/s downstream
+					// (device: 35KB/s CAA, speedtest 86-140Kbps).
+					// Poll fast while downstream data is flowing;
+					// the pacer remains the total-qps cap.
 					interval := int64(50 * time.Millisecond)
-					if c.ep.Unacked() > 0 || c.ep.Queued() > 0 {
-						interval = int64(2 * time.Millisecond)
+					if c.ep.Unacked() > 0 || c.ep.Queued() > 0 ||
+						time.Since(time.Unix(0, lastDownstream.Load())) < 3*time.Second {
+						interval = int64(1 * time.Millisecond)
 					}
 					now := time.Now().UnixNano()
 					last := lastPoll.Load()
@@ -500,6 +521,9 @@ func (c *DNSClient) Run(ctx context.Context) {
 				frames := unpackFrames(resp)
 				if len(frames) > 0 {
 					lastActivity.Store(time.Now().UnixNano())
+				}
+				if len(resp) > 64 { // data frames, not ACK-only
+					lastDownstream.Store(time.Now().UnixNano())
 				}
 				for _, f := range frames {
 					c.ep.HandleWire(f)
@@ -577,6 +601,19 @@ func (s *DNSServer) HandleQuery(wire []byte) []byte {
 		}
 		ep := sess.ep
 		ep.HandleWire(frame)
+		// Long-poll: if no downstream is queued yet, wait briefly
+		// for the exit to produce some instead of answering empty.
+		// 128 client workers otherwise race ahead of the exit and
+		// burn the qps budget on ACK-only responses (harness:
+		// 770 queries for 256KB = 340B/query). Legacy/dnstt-style
+		// servers hold the response; 30ms is well inside resolver
+		// timeouts and adds no latency when data is ready.
+		if ep.Queued() == 0 {
+			deadline := time.Now().Add(30 * time.Millisecond)
+			for ep.Queued() == 0 && time.Now().Before(deadline) {
+				time.Sleep(2 * time.Millisecond)
+			}
+		}
 		// Drain downstream frames fitting the EFFECTIVE response
 		// budget (resolver EDNS cap + question length). Draining
 		// against the larger record budget and then packFrames-ing

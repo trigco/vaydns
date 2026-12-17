@@ -5,6 +5,7 @@ import (
 	"crypto/rand"
 	"io"
 	"net"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -412,5 +413,87 @@ func TestE2ELossyPath(t *testing.T) {
 		if got[i] != msg[i] {
 			t.Fatalf("lossy echo mismatch at %d", i)
 		}
+	}
+}
+
+// Lossy+RTT harness: 100ms one-way delay, every 20th response
+// dropped, concurrent workers. Measures downstream goodput of a
+// 256KB download — the device failure mode (poll gate + worker
+// ceiling capped Smart at ~35KB/s while legacy did ~375KB/s).
+func TestE2ELossyRTTThroughput(t *testing.T) {
+	var priv [32]byte
+	rand.Read(priv[:])
+	pub, _ := curve25519.X25519(priv[:], curve25519.Basepoint)
+	payload := make([]byte, 256*1024)
+	rand.Read(payload)
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go func(c net.Conn) { c.Write(payload); c.Close() }(c)
+		}
+	}()
+	srv, err := NewDNSServer("st.example.bond", priv[:], "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var count int64
+	rt := func(wire []byte) []byte {
+		n := atomic.AddInt64(&count, 1)
+		time.Sleep(100 * time.Millisecond) // resolver RTT
+		if n%20 == 0 {
+			return nil
+		} // 5% loss
+		return srv.HandleQuery(wire)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	client, err := NewDNSClientWithRoundTrip("st.example.bond", pub, 1000, rt)
+	if err != nil {
+		t.Fatal(err)
+	}
+	client.rtConcurrent = true
+	go client.Run(ctx)
+	go ServeSocks(ctx, "127.0.0.1:11081", client.Endpoint())
+	time.Sleep(100 * time.Millisecond)
+	conn, err := net.DialTimeout("tcp", "127.0.0.1:11081", 5*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	conn.SetDeadline(time.Now().Add(60 * time.Second))
+	conn.Write([]byte{5, 1, 0})
+	greet := make([]byte, 2)
+	io.ReadFull(conn, greet)
+	_, portStr, _ := net.SplitHostPort(ln.Addr().String())
+	port := 0
+	for _, ch := range portStr {
+		port = port*10 + int(ch-'0')
+	}
+	start := time.Now()
+	conn.Write([]byte{5, 1, 0, 1, 127, 0, 0, 1, byte(port >> 8), byte(port)})
+	reply := make([]byte, 10)
+	if _, err := io.ReadFull(conn, reply); err != nil {
+		t.Fatal("socks reply:", err)
+	}
+	got, err := io.ReadAll(conn)
+	elapsed := time.Since(start)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != len(payload) {
+		t.Fatalf("got %d of %d bytes", len(got), len(payload))
+	}
+	kbps := float64(len(got)) / elapsed.Seconds() / 1024
+	t.Logf("256KB download: %v, %.0f KB/s, %d queries", elapsed, kbps, count)
+	if kbps < 100 {
+		t.Fatalf("throughput %.0f KB/s below 100 KB/s floor (poll/worker ceiling regression)", kbps)
 	}
 }

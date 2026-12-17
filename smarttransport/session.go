@@ -92,6 +92,7 @@ type queued struct {
 	stream   uint8
 	priority Priority
 	payload  []byte
+	fin      bool // must not overtake queued data of the same stream
 }
 
 // Sender assigns sequence numbers, piggybacks ACK+SACK on every frame,
@@ -158,7 +159,7 @@ func (s *Sender) Queue(stream uint8, prio Priority, payload []byte) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	cp := append([]byte(nil), payload...)
-	s.queues[prio] = append(s.queues[prio], queued{stream, prio, cp})
+	s.queues[prio] = append(s.queues[prio], queued{stream: stream, priority: prio, payload: cp})
 }
 
 // Next returns the next sealed frame to transmit, or nil if the pacing
@@ -327,6 +328,18 @@ func (s *Sender) QueueRetransmits(now time.Time) int {
 	return n
 }
 
+func (s *Sender) streamQueuedLocked(stream uint8) int {
+	n := 0
+	for _, q := range s.queues {
+		for _, item := range q {
+			if item.stream == stream {
+				n++
+			}
+		}
+	}
+	return n
+}
+
 func (s *Sender) Unacked() int {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -343,6 +356,16 @@ func (s *Sender) Queued() int {
 	return n
 }
 
+// QueueFin queues a stream FIN behind all already-queued data of
+// that stream. FIN used to queue at high priority and overtake bulk
+// data: receiver delivered FIN, closed the stream, and discarded
+// the download tail (harness: 32KB of 256KB arrived).
+func (s *Sender) QueueFin(stream uint8) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.queues[PriorityBulk] = append(s.queues[PriorityBulk], queued{stream: stream, priority: PriorityBulk, fin: true})
+}
+
 func (s *Sender) popLocked() *queued {
 	s.slots++
 	order := []Priority{PriorityHigh, PriorityNormal, PriorityBulk}
@@ -357,12 +380,21 @@ func (s *Sender) popLocked() *queued {
 		// 32KB write is ~290 upstream frames; strict FIFO let it
 		// head-of-line block every other stream (DNS included) for
 		// seconds at carrier qps.
-		idx := 0
+		idx := -1
 		for i, q := range s.queues[p] {
+			if q.fin && s.streamQueuedLocked(q.stream) > 1 {
+				continue // data of this stream still queued ahead
+			}
 			if q.stream != s.lastStream[p] {
 				idx = i
 				break
 			}
+			if idx < 0 {
+				idx = i
+			}
+		}
+		if idx < 0 {
+			continue
 		}
 		q := s.queues[p][idx]
 		s.queues[p] = append(s.queues[p][:idx], s.queues[p][idx+1:]...)

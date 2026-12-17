@@ -23,11 +23,12 @@ type Endpoint struct {
 	streams map[uint8]*Stream
 	nextID  uint8
 	// OnNewStream (server side) is called for a stream opened by peer.
-	OnNewStream func(*Stream)
-	closed      bool
-	chunk       int // default Write chunk (upstream query payload)
-	bytesUp     int64
-	bytesDown   int64
+	OnNewStream        func(*Stream)
+	closed             bool
+	chunk              int // default Write chunk (upstream query payload)
+	bytesUp            int64
+	bytesDown          int64
+	lastRetransmitScan atomic.Int64
 }
 
 func NewEndpoint(key []byte, serverSide bool, qps float64) (*Endpoint, error) {
@@ -156,7 +157,14 @@ func (e *Endpoint) removeStream(id uint8) {
 // NextOutbound returns the next sealed frame (data/parity/retransmit),
 // queueing RTO retransmits first. Nil when pacing/idle.
 func (e *Endpoint) NextOutbound() []byte {
-	e.sender.QueueRetransmits(time.Now())
+	// 128 pump workers call this in a spin when pacing is exhausted;
+	// scanning the unacked map on every call burns CPU. RTO is
+	// >=500ms, so a 50ms scan cadence loses nothing.
+	now := time.Now().UnixNano()
+	last := e.lastRetransmitScan.Load()
+	if now-last > int64(50*time.Millisecond) && e.lastRetransmitScan.CompareAndSwap(last, now) {
+		e.sender.QueueRetransmits(time.Now())
+	}
 	return e.sender.Next()
 }
 
@@ -270,7 +278,7 @@ func (s *Stream) Close() error {
 	s.closed = true
 	s.cond.Broadcast()
 	s.mu.Unlock()
-	s.ep.sender.Queue(s.ID, PriorityHigh, nil)
+	s.ep.sender.QueueFin(s.ID)
 	s.ep.removeStream(s.ID)
 	return nil
 }

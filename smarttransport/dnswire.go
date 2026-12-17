@@ -31,7 +31,7 @@ import (
 
 var b32 = base32.StdEncoding.WithPadding(base32.NoPadding)
 
-const MaxDownstreamPayload = 950 // wire answer incl. long question stays <~1232: 1000B answers fragmented/dropped on carrier+public paths
+const MaxDownstreamPayload = 1100 // legacy MTU 1400 answers pass Md carrier at 3Mbps; 950/opt1232 cap left bytes/query on table
 
 // MaxDownstreamPayloadCAA is the pre-base64 payload budget for CAA
 // answers (base64 inflates by 4/3, plus CAA tag overhead).
@@ -67,8 +67,8 @@ func downstreamChunk(qtype uint16) int {
 
 func downstreamChunkFor(budget int) int {
 	chunk := budget - Overhead - 2 - (6 + 3*DefaultGroupSize) - 8
-	if chunk > 900 {
-		chunk = 900
+	if chunk > 1024 {
+		chunk = 1024
 	}
 	if chunk < 128 {
 		chunk = 128
@@ -90,15 +90,24 @@ func effectiveBudget(msg *dns.Message, q dns.Question) int {
 			optSize = int(rr.Class)
 		}
 	}
-	if optSize > 1232 {
-		optSize = 1232 // DNS-flag-day cap: bigger UDP answers fragment on carrier paths
+	if optSize > 1400 {
+		optSize = 1400 // client asks 1400; legacy 1400-MTU answers proven on carrier
 	}
 	// Wire overhead: DNS header, question (name+type+class), answer
 	// RR header + record header, OPT echo, safety margin.
 	overhead := 12 + 4 + 12 + 11 + 16
+	nameLen := 0
 	for _, label := range q.Name {
-		overhead += len(label) + 1
+		nameLen += len(label) + 1
 	}
+	// Poll names are ~180 chars shorter than data names; sizing the
+	// chunk from the current name made it flip per query and frames
+	// sealed for a poll budget did not fit data-query responses
+	// (requeue + ACK-only waste). Assume the long name always.
+	if nameLen < 240 {
+		nameLen = 240
+	}
+	overhead += nameLen
 	avail := optSize - overhead
 	if q.Type == dns.RRTypeCAA {
 		avail = avail * 3 / 4 // base64 inflation in the CAA value
@@ -414,7 +423,7 @@ func (c *DNSClient) Run(ctx context.Context) {
 	// capped Smart at ~100 qps (~35-70KB/s observed) regardless
 	// of the 1000 qps pacer. 192 workers (128 at 288ms device RTT
 	// still capped at ~444 qps), pacer still caps total qps.
-	workers := 192
+	workers := 256
 	if c.roundTrip != nil && !c.rtConcurrent {
 		workers = 1 // in-memory test transport is not concurrent
 	}
@@ -435,13 +444,13 @@ func (c *DNSClient) Run(ctx context.Context) {
 				ok, err := qOK.Swap(0), qErr.Swap(0)
 				cur := c.ep.sender.pacer.QPS()
 				switch {
-				case err > 20 && err > ok:
+				case err > 20 && err > ok*3:
 					// Majority dropping: back off gently. The old
 					// err*4>ok halving collapsed pacing to the 150
 					// floor on ordinary lossy carrier paths (20%
 					// timeouts is normal there), throttling Smart
 					// to a fraction of legacy speed.
-					c.ep.sender.pacer.SetQPS(max(cur*0.7, 250))
+					c.ep.sender.pacer.SetQPS(max(cur*0.85, 400))
 				case ok > 50 && cur < maxQPS:
 					c.ep.sender.pacer.SetQPS(min(cur*1.25, maxQPS))
 				}
@@ -522,16 +531,19 @@ func (c *DNSClient) Run(ctx context.Context) {
 						continue
 					}
 				}
-				// Timeout from measured RTT: fixed 1s timed out
-				// healthy queries at loaded RTT ~1000ms, feeding
-				// adaptive-pacing backoff + duplicate retransmits
-				// (collapse/drop under load).
-				qTimeout := 3 * c.ep.SRTT()
-				if qTimeout < 1000*time.Millisecond {
-					qTimeout = 1000 * time.Millisecond
+				// Timeout caps worker parking on lost queries:
+				// 3*SRTT up to 2.5s (v0.8.36) parked workers so
+				// long that effective qps collapsed (device
+				// 2Mbps -> 440Kbps). Legacy uses fixed 500ms.
+				// A timed-out query is not fatal: retransmit/FEC
+				// recovers the frame; freeing the worker is what
+				// keeps the query clock full.
+				qTimeout := 2 * c.ep.SRTT()
+				if qTimeout < 400*time.Millisecond {
+					qTimeout = 400 * time.Millisecond
 				}
-				if qTimeout > 2500*time.Millisecond {
-					qTimeout = 2500 * time.Millisecond
+				if qTimeout > 800*time.Millisecond {
+					qTimeout = 800 * time.Millisecond
 				}
 				resp, err := c.queryOn(conn, frame, qTimeout)
 				if err != nil {
@@ -656,9 +668,11 @@ func (s *DNSServer) HandleQuery(wire []byte) []byte {
 		// Keep future downstream chunks inside what this resolver
 		// actually passes (hello names are shorter than data names,
 		// so handshake-time sizing can overshoot).
-		if c := downstreamChunkFor(budget); c < ep.chunk {
-			ep.SetChunk(c)
-		}
+		// Chunk follows the resolver budget BOTH ways: shrink-only
+		// meant one small-OPT query permanently shrank frames for
+		// the session. Sender splits/merges queued payloads to the
+		// current size at seal time, so resizing is safe.
+		ep.SetChunk(downstreamChunkFor(budget))
 		for budget > 64 {
 			next := ep.NextOutbound()
 			if next == nil {
@@ -779,7 +793,7 @@ func (s *DNSServer) ServeUDP(ctx context.Context, addr string) error {
 	}
 	go func() { <-ctx.Done(); pc.Close() }()
 	buf := make([]byte, 4096)
-	sem := make(chan struct{}, 512) // long-poll holds queries; 192 workers/session
+	sem := make(chan struct{}, 768) // long-poll holds queries; 256 workers/session
 	for {
 		n, peer, err := pc.ReadFrom(buf)
 		if err != nil {

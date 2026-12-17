@@ -424,7 +424,7 @@ func TestE2ELossyRTTThroughput(t *testing.T) {
 	var priv [32]byte
 	rand.Read(priv[:])
 	pub, _ := curve25519.X25519(priv[:], curve25519.Basepoint)
-	payload := make([]byte, 256*1024)
+	payload := make([]byte, 512*1024)
 	rand.Read(payload)
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
@@ -447,10 +447,13 @@ func TestE2ELossyRTTThroughput(t *testing.T) {
 	var count int64
 	rt := func(wire []byte) []byte {
 		n := atomic.AddInt64(&count, 1)
-		time.Sleep(100 * time.Millisecond) // resolver RTT
-		if n%20 == 0 {
+		time.Sleep(300 * time.Millisecond) // device resolver RTT
+		if n%10 == 0 {
+			// Lost response: worker parks until query timeout
+			// (~700ms total). Pre-fix timeout reached 2.5s.
+			time.Sleep(400 * time.Millisecond)
 			return nil
-		} // 5% loss
+		} // 10% loss
 		return srv.HandleQuery(wire)
 	}
 	ctx, cancel := context.WithCancel(context.Background())
@@ -492,8 +495,8 @@ func TestE2ELossyRTTThroughput(t *testing.T) {
 		t.Fatalf("got %d of %d bytes", len(got), len(payload))
 	}
 	kbps := float64(len(got)) / elapsed.Seconds() / 1024
-	t.Logf("256KB download: %v, %.0f KB/s, %d queries", elapsed, kbps, count)
-	if kbps < 250 {
-		t.Fatalf("throughput %.0f KB/s below 250 KB/s floor (poll/worker ceiling regression)", kbps)
+	t.Logf("512KB download: %v, %.0f KB/s, %d queries", elapsed, kbps, count)
+	if kbps < 200 {
+		t.Fatalf("throughput %.0f KB/s below 200 KB/s floor (poll/worker ceiling regression)", kbps)
 	}
 }

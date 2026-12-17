@@ -265,14 +265,11 @@ func (s *Stream) WriteChunked(p []byte, chunk int) (int, error) {
 	// 1000ms at 2Mbps). Cap near the bandwidth-delay product:
 	// downstream ~128KB, upstream ~48KB. Blocking here closes the
 	// exit TCP window / pauses tun2socks instead of queueing.
-	capBytes := 48 * 1024
+	capBytes := 96 * 1024
 	if chunk > 200 {
-		capBytes = 128 * 1024
+		capBytes = 192 * 1024
 	}
 	for len(p) > 0 {
-		for s.ep.sender.QueuedBytes() > capBytes && !s.ep.closed {
-			time.Sleep(2 * time.Millisecond)
-		}
 		// Priority heuristic per chunk: first bytes (request,
 		// poster) high, bulk demotes mid-write. Explicit priority
 		// (DNS) always wins. Thresholds tightened: 32KB-high let
@@ -293,6 +290,15 @@ func (s *Stream) WriteChunked(p []byte, chunk int) (int, error) {
 				s.prio = PriorityBulk
 			default:
 				s.prio = PriorityNormal
+			}
+		}
+		// Upstream high-priority writes (TCP ACKs, requests) bypass
+		// the cap: v0.8.36's 48KB upstream cap blocked ACKs behind
+		// upload bulk, stalling the download window (loaded
+		// latency 1.2s, FAST 440Kbps). Downstream stays capped.
+		if !(chunk <= 200 && s.prio == PriorityHigh) {
+			for s.ep.sender.QueuedBytes() > capBytes && !s.ep.closed {
+				time.Sleep(2 * time.Millisecond)
 			}
 		}
 		s.ep.sender.Queue(s.ID, s.prio, p[:n])

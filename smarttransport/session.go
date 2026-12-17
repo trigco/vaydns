@@ -139,9 +139,9 @@ func (s *Sender) rtoLocked() time.Duration {
 	if s.srtt == 0 {
 		return RetransmitAfter
 	}
-	rto := s.srtt*3/2 + 100*time.Millisecond
-	if rto < 500*time.Millisecond {
-		rto = 500 * time.Millisecond
+	rto := s.srtt*5/4 + 50*time.Millisecond
+	if rto < 350*time.Millisecond {
+		rto = 350 * time.Millisecond
 	}
 	if rto > 2500*time.Millisecond {
 		rto = 2500 * time.Millisecond
@@ -235,6 +235,27 @@ func (s *Sender) Next() []byte {
 		}
 		return nil
 	}
+	// Resize to the CURRENT chunk: queued payloads were chunked at
+	// write time, but the resolver budget (hence chunk) can change
+	// mid-session. Split oversize, merge same-stream undersize, so
+	// every frame fills the current answer budget.
+	if s.maxPayload > 0 && !q.fin {
+		if len(q.payload) > s.maxPayload {
+			rest := queued{stream: q.stream, priority: q.priority, payload: q.payload[s.maxPayload:]}
+			q.payload = q.payload[:s.maxPayload]
+			s.queues[q.priority] = append([]queued{rest}, s.queues[q.priority]...)
+		} else {
+			kept := s.queues[q.priority][:0]
+			for _, item := range s.queues[q.priority] {
+				if item.stream == q.stream && !item.fin && len(q.payload)+len(item.payload) <= s.maxPayload {
+					q.payload = append(q.payload, item.payload...)
+				} else {
+					kept = append(kept, item)
+				}
+			}
+			s.queues[q.priority] = kept
+		}
+	}
 	if s.pacer != nil && !s.pacer.Allow() {
 		s.queues[q.priority] = append([]queued{*q}, s.queues[q.priority]...)
 		return nil
@@ -312,7 +333,7 @@ func (s *Sender) OnAck(ack uint16, sack uint8) {
 	// it now instead (rate-limited per frame).
 	if sack != 0 {
 		for seq, u := range s.unacked {
-			if uint16(seq) == ack+1 && now.Sub(u.sentAt) > 120*time.Millisecond && len(s.resendQ) < 256 {
+			if uint16(seq) == ack+1 && now.Sub(u.sentAt) > 60*time.Millisecond && len(s.resendQ) < 256 {
 				s.resendQ = append(s.resendQ, u.wire)
 				u.sentAt = now
 				u.tries++

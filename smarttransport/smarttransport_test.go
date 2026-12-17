@@ -339,7 +339,7 @@ func TestAQMQueueCapAndPhantomDrop(t *testing.T) {
 		close(done)
 	}()
 	time.Sleep(300 * time.Millisecond)
-	if qb := ep.sender.QueuedBytes(); qb > 160*1024 {
+	if qb := ep.sender.QueuedBytes(); qb > 224*1024 { // 192KB cap + one chunk
 		t.Fatalf("queued bytes %d exceeds AQM cap (bufferbloat)", qb)
 	}
 	select {
@@ -357,5 +357,40 @@ func TestAQMQueueCapAndPhantomDrop(t *testing.T) {
 	cep.deliver(Frame{Type: TypeData, StreamID: 9, Payload: []byte("late")})
 	if len(cep.streams) != 0 {
 		t.Fatal("phantom stream created from late frame")
+	}
+}
+
+// Chunk resize: queued payloads split/merge to the current chunk so a
+// resolver budget change mid-session neither stalls oversize frames
+// nor wastes answers on undersize ones (shrink-only chunk bug).
+func TestSenderResizeSplitMerge(t *testing.T) {
+	key := make([]byte, 32)
+	ep, err := NewEndpoint(key, true, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	st := newStream(ep, 3)
+	ep.streams[3] = st
+	ep.SetChunk(900)
+	st.Write(make([]byte, 2700)) // 3x900 queued
+	ep.SetChunk(300)             // budget shrank: frames must split
+	for i := 0; i < 9; i++ {
+		wire := ep.NextOutbound()
+		if wire == nil {
+			t.Fatalf("frame %d nil", i)
+		}
+		if len(wire) > 300+Overhead {
+			t.Fatalf("frame %d wire %d exceeds shrunk chunk", i, len(wire))
+		}
+	}
+	ep2, _ := NewEndpoint(key, true, 0)
+	st2 := newStream(ep2, 3)
+	ep2.streams[3] = st2
+	ep2.SetChunk(300)
+	st2.Write(make([]byte, 900)) // 3x300 queued
+	ep2.SetChunk(900)            // budget grew: merge into one frame
+	wire := ep2.NextOutbound()
+	if len(wire) != 900+Overhead {
+		t.Fatalf("merged wire %d, want %d", len(wire), 900+Overhead)
 	}
 }

@@ -125,8 +125,19 @@ type Sender struct {
 	ackedWin     int      // frames ACK-pruned in current loss window
 	retransmits  int64    // cumulative fast+RTO retransmits (telemetry)
 	lostWin      int      // fast/RTO retransmits in current loss window
-	extSackBytes int      // poll-payload SACK bitmap size (0 = default 48)
+	extSackBytes int      // poll-payload SACK bitmap size (0 = default 64)
+	v2           bool     // per-stream ordering: 4B stream-seq prefix
+	streamSeq    map[uint8]uint32
 }
+
+// MaxUnacked bounds in-flight frames. Without a window the sender
+// sealed fresh frames without limit while one lost gap frame held
+// cumulative ACK: receiver buffered thousands, ext-SACK (384 seqs)
+// could not prune them, RTO resent duplicates at ~500/s, AQM queue
+// filled with resends and exit reads blocked — payload starved to
+// ACK-only despite an active download. 512 frames >> BDP
+// (~112KB at 3Mbps/300ms downstream) and inside ext-SACK range.
+const MaxUnacked = 512
 
 type unackedFrame struct {
 	wire   []byte
@@ -254,6 +265,9 @@ func (s *Sender) Next() []byte {
 		return out
 	}
 	s.resendTurn = true
+	if len(s.unacked) >= MaxUnacked && len(s.pending) == 0 {
+		return nil // window full: retransmits/front above still drain
+	}
 	if len(s.pending) > 0 {
 		if s.pacer != nil && !s.pacer.Allow() {
 			return nil
@@ -293,14 +307,18 @@ func (s *Sender) Next() []byte {
 	// write time, but the resolver budget (hence chunk) can change
 	// mid-session. Split oversize, merge same-stream undersize, so
 	// every frame fills the current answer budget.
+	limit := s.maxPayload
+	if s.v2 && limit > 4 {
+		limit -= 4 // stream-seq prefix rides inside the chunk budget
+	}
 	if s.maxPayload > 0 && !q.fin {
-		if len(q.payload) > s.maxPayload {
+		if len(q.payload) > limit {
 			// Copy both halves: sharing the underlying array let a
 			// later coalesce/merge append overwrite the rest bytes
 			// (name-carrier chunk64 corruption in e2e).
 			rest := queued{stream: q.stream, priority: q.priority,
-				payload: append([]byte(nil), q.payload[s.maxPayload:]...)}
-			q.payload = append([]byte(nil), q.payload[:s.maxPayload]...)
+				payload: append([]byte(nil), q.payload[limit:]...)}
+			q.payload = append([]byte(nil), q.payload[:limit]...)
 			s.queues[q.priority] = append([]queued{rest}, s.queues[q.priority]...)
 		} else {
 			// Merge only CONSECUTIVE head items of the same stream:
@@ -310,7 +328,7 @@ func (s *Sender) Next() []byte {
 			for len(s.queues[q.priority]) > 0 {
 				item := s.queues[q.priority][0]
 				if item.stream != q.stream || item.fin ||
-					len(q.payload)+len(item.payload) > s.maxPayload {
+					len(q.payload)+len(item.payload) > limit {
 					break
 				}
 				merged := make([]byte, 0, len(q.payload)+len(item.payload))
@@ -323,7 +341,28 @@ func (s *Sender) Next() []byte {
 		s.queues[q.priority] = append([]queued{*q}, s.queues[q.priority]...)
 		return nil
 	}
-	f := Frame{Type: TypeData, StreamID: q.stream, Seq: s.seq, Payload: q.payload}
+	payload := q.payload
+	if s.v2 {
+		// Per-stream sequence prefix (FIN = high bit, so an
+		// FEC-recovered FIN keeps its meaning). Assigned at seal
+		// time, after split/merge resize, so frame count changes
+		// never leave stream-seq gaps.
+		if s.streamSeq == nil {
+			s.streamSeq = map[uint8]uint32{}
+		}
+		ss := s.streamSeq[q.stream]
+		s.streamSeq[q.stream] = ss + 1
+		if q.fin {
+			ss |= 0x80000000
+		}
+		payload = make([]byte, 4+len(q.payload))
+		binary.BigEndian.PutUint32(payload, ss)
+		copy(payload[4:], q.payload)
+	}
+	f := Frame{Type: TypeData, StreamID: q.stream, Seq: s.seq, Payload: payload}
+	if q.fin {
+		f.Flags |= FlagFin
+	}
 	s.seq++
 	if s.queuedLocked() {
 		f.Flags |= FlagMoreData
@@ -599,7 +638,7 @@ func (s *Sender) PollFrame() []byte {
 		// duplicates. Bitmap covers the next ~384 seqs.
 		n := s.extSackBytes
 		if n == 0 {
-			n = 48
+			n = 64 // 512 seqs = MaxUnacked window
 		}
 		f.Payload = s.recv.extSackPayload(n)
 	}
@@ -610,11 +649,18 @@ func (s *Sender) PollFrame() []byte {
 }
 
 // Receiver reorders, deduplicates, FEC-recovers, and tracks ACK/SACK.
+// v1 delivers globally in-order (one lost frame stalls all streams);
+// v2 delivers per-stream in-order — a gap stalls only its own
+// stream, other streams (and the exit reads feeding them) keep
+// flowing. Global seq still drives ACK/SACK/retransmit/FEC.
 type Receiver struct {
-	mu       sync.Mutex
-	next     uint32 // next expected seq
-	buffered map[uint32]Frame
-	seen     map[uint32][]byte // recent payloads for FEC
+	mu         sync.Mutex
+	next       uint32 // next expected global seq (ACK state)
+	buffered   map[uint32]Frame
+	seen       map[uint32][]byte // recent payloads for FEC
+	v2         bool
+	streamNext map[uint8]uint32
+	streamPend map[uint8]map[uint32]Frame
 }
 
 func NewReceiver() *Receiver {
@@ -626,30 +672,23 @@ func NewReceiver() *Receiver {
 func (r *Receiver) Accept(f Frame) []Frame {
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	var out []Frame
 	if f.Type == TypeParity {
-		paritySeq := f.Seq
 		if seq, payload, err := fecRecover(f.Payload, r.seen); err == nil && seq >= r.next {
-			stream := fecRecoverStream(f.Payload, seq)
-			r.buffered[seq] = Frame{Type: TypeData, StreamID: stream, Seq: seq, Payload: payload}
-			r.seen[seq] = payload
+			if _, dup := r.buffered[seq]; !dup {
+				stream := fecRecoverStream(f.Payload, seq)
+				rec := Frame{Type: TypeData, StreamID: stream, Seq: seq, Payload: payload}
+				r.buffered[seq] = rec
+				r.seen[seq] = payload
+				out = append(out, r.deliverLocked(rec)...)
+			}
 		}
-		// Parity consumes a seq; mark it skippable so ordering
+		// Parity consumes a seq; mark it skippable so ACK state
 		// does not stall waiting for it as data.
-		if paritySeq >= r.next {
-			r.buffered[paritySeq] = Frame{Type: TypeParity, Seq: paritySeq}
+		if f.Seq >= r.next {
+			r.buffered[f.Seq] = Frame{Type: TypeParity, Seq: f.Seq}
 		}
-		var out []Frame
-		for {
-			next, ok := r.buffered[r.next]
-			if !ok {
-				break
-			}
-			delete(r.buffered, r.next)
-			if next.Type == TypeData {
-				out = append(out, next)
-			}
-			r.next++
-		}
+		out = append(out, r.advanceLocked()...)
 		return out
 	}
 	if f.Type != TypeData || f.Seq < r.next {
@@ -663,18 +702,8 @@ func (r *Receiver) Accept(f Frame) []Frame {
 	}
 	r.buffered[f.Seq] = f
 	r.seen[f.Seq] = append([]byte(nil), f.Payload...)
-	var out []Frame
-	for {
-		next, ok := r.buffered[r.next]
-		if !ok {
-			break
-		}
-		delete(r.buffered, r.next)
-		if next.Type == TypeData {
-			out = append(out, next)
-		}
-		r.next++
-	}
+	out = append(out, r.deliverLocked(f)...)
+	out = append(out, r.advanceLocked()...)
 	// Bound FEC memory: keep only the last 64 payloads.
 	if len(r.seen) > 128 {
 		seqs := make([]int, 0, len(r.seen))
@@ -685,6 +714,69 @@ func (r *Receiver) Accept(f Frame) []Frame {
 		for _, s := range seqs[:len(seqs)-64] {
 			delete(r.seen, uint32(s))
 		}
+	}
+	return out
+}
+
+// advanceLocked moves cumulative ACK state over contiguous global
+// seqs. In v1 it also delivers; in v2 delivery already happened
+// per-stream in deliverLocked, this only prunes ACK bookkeeping.
+func (r *Receiver) advanceLocked() []Frame {
+	var out []Frame
+	for {
+		next, ok := r.buffered[r.next]
+		if !ok {
+			break
+		}
+		delete(r.buffered, r.next)
+		if !r.v2 && next.Type == TypeData {
+			out = append(out, next)
+		}
+		r.next++
+	}
+	return out
+}
+
+// deliverLocked: v2 per-stream in-order delivery. A lost frame
+// stalls only its stream; every other stream delivers immediately
+// (v1 global ordering starved the whole session behind one gap).
+func (r *Receiver) deliverLocked(f Frame) []Frame {
+	if !r.v2 {
+		return nil // advanceLocked delivers
+	}
+	if len(f.Payload) < 4 {
+		return nil
+	}
+	ss := binary.BigEndian.Uint32(f.Payload)
+	fin := ss&0x80000000 != 0
+	ss &^= 0x80000000
+	if r.streamNext == nil {
+		r.streamNext = map[uint8]uint32{}
+		r.streamPend = map[uint8]map[uint32]Frame{}
+	}
+	next := r.streamNext[f.StreamID]
+	if ss < next {
+		return nil // duplicate already delivered
+	}
+	d := Frame{Type: TypeData, StreamID: f.StreamID, Seq: f.Seq, Payload: f.Payload[4:]}
+	if fin {
+		d.Flags |= FlagFin
+	}
+	pend := r.streamPend[f.StreamID]
+	if pend == nil {
+		pend = map[uint32]Frame{}
+		r.streamPend[f.StreamID] = pend
+	}
+	pend[ss] = d
+	var out []Frame
+	for {
+		fr, ok := pend[r.streamNext[f.StreamID]]
+		if !ok {
+			break
+		}
+		delete(pend, r.streamNext[f.StreamID])
+		r.streamNext[f.StreamID]++
+		out = append(out, fr)
 	}
 	return out
 }

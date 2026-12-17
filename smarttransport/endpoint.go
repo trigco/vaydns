@@ -152,6 +152,17 @@ func (e *Endpoint) OpenStream() (*Stream, error) {
 	return nil, errors.New("smarttransport: no free stream")
 }
 
+// SetV2 enables per-stream ordering (ST2 handshake). Must be set
+// before any stream data is queued/delivered.
+func (e *Endpoint) SetV2() {
+	e.sender.mu.Lock()
+	e.sender.v2 = true
+	e.sender.mu.Unlock()
+	e.recv.mu.Lock()
+	e.recv.v2 = true
+	e.recv.mu.Unlock()
+}
+
 // SetChunk sets the default stream Write chunk size. The client sets
 // it from the query-name capacity of its domain (see DNSClient).
 func (e *Endpoint) SetChunk(n int) {

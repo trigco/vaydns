@@ -27,22 +27,32 @@ type ClientHello struct {
 	ephPriv  [32]byte
 }
 
-// MarshalClientHello: magic "ST1" || clientID || ephPub (43 bytes,
-// fits one upstream query payload).
+// MarshalClientHello: magic "ST2" || clientID || ephPub (43 bytes,
+// fits one upstream query payload). ST2 = per-stream ordering
+// (4-byte stream-seq prefix on data payloads, FIN in its high bit):
+// global in-order delivery meant one lost downstream frame stalled
+// EVERY stream behind it — exit reads starved, answers went
+// ACK-only (~50B/response at 1000 qps, device CAA 180 Kbps) while
+// retransmits flooded. Old servers reject ST2 (handshake fails,
+// app falls back to legacy); deploy server before app. ST1 clients
+// keep global ordering against a new server.
 func (h *ClientHello) Marshal() []byte {
-	out := []byte{'S', 'T', '1'}
+	out := []byte{'S', 'T', '2'}
 	out = append(out, h.ClientID[:]...)
 	out = append(out, h.EphPub[:]...)
 	return out
 }
 
-func ParseClientHello(p []byte) (clientID [ClientIDSize]byte, ephPub [32]byte, err error) {
-	if len(p) != 3+ClientIDSize+32 || string(p[:3]) != "ST1" {
-		return clientID, ephPub, errors.New("smarttransport: bad client hello")
+// ParseClientHello returns clientID, ephPub and protocol version
+// (1 = global ordering, 2 = per-stream ordering).
+func ParseClientHello(p []byte) (clientID [ClientIDSize]byte, ephPub [32]byte, version int, err error) {
+	if len(p) != 3+ClientIDSize+32 || p[0] != 'S' || p[1] != 'T' ||
+		(p[2] != '1' && p[2] != '2') {
+		return clientID, ephPub, 0, errors.New("smarttransport: bad client hello")
 	}
 	copy(clientID[:], p[3:3+ClientIDSize])
 	copy(ephPub[:], p[3+ClientIDSize:])
-	return clientID, ephPub, nil
+	return clientID, ephPub, int(p[2] - '0'), nil
 }
 
 func NewClientHello() (*ClientHello, error) {
@@ -92,27 +102,32 @@ func ServerSessionKey(serverPriv, clientID, ephPub []byte) ([]byte, error) {
 	return deriveKey(shared, clientID, ephPub)
 }
 
-// ServerHello is a sealed TypeHandshake frame with payload "ST1-OK";
-// only the real server (static private key holder) can produce it.
-func SealServerHello(key []byte) ([]byte, error) {
+// ServerHello is a sealed TypeHandshake frame with payload
+// "ST<version>-OK"; only the real server (static private key
+// holder) can produce it.
+func SealServerHello(key []byte, version int) ([]byte, error) {
 	c, err := NewCodec(key, true)
 	if err != nil {
 		return nil, err
 	}
-	return c.Seal(Frame{Type: TypeHandshake, Seq: 0xFFFFFE, Payload: []byte("ST1-OK")}), nil
+	payload := []byte{'S', 'T', byte('0' + version), '-', 'O', 'K'}
+	return c.Seal(Frame{Type: TypeHandshake, Seq: 0xFFFFFE, Payload: payload}), nil
 }
 
-func VerifyServerHello(key, wire []byte) error {
+// VerifyServerHello returns the negotiated protocol version.
+func VerifyServerHello(key, wire []byte) (int, error) {
 	c, err := NewCodec(key, false)
 	if err != nil {
-		return err
+		return 0, err
 	}
 	f, err := c.Open(wire)
 	if err != nil {
-		return err
+		return 0, err
 	}
-	if f.Type != TypeHandshake || string(f.Payload) != "ST1-OK" {
-		return errors.New("smarttransport: bad server hello")
+	if f.Type != TypeHandshake || len(f.Payload) != 6 ||
+		string(f.Payload[:2]) != "ST" || string(f.Payload[3:]) != "-OK" ||
+		(f.Payload[2] != '1' && f.Payload[2] != '2') {
+		return 0, errors.New("smarttransport: bad server hello")
 	}
-	return nil
+	return int(f.Payload[2] - '0'), nil
 }

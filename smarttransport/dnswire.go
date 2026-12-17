@@ -395,8 +395,12 @@ func NewDNSClientWithRoundTripRecord(domain string, serverPub []byte, qps float6
 	if len(frames) == 0 {
 		return nil, errors.New("smarttransport handshake: empty response")
 	}
-	if err := VerifyServerHello(key, frames[0]); err != nil {
+	ver, err := VerifyServerHello(key, frames[0])
+	if err != nil {
 		return nil, err
+	}
+	if ver >= 2 {
+		ep.SetV2()
 	}
 	return c, nil
 }
@@ -480,9 +484,13 @@ func NewDNSClientResolvers(domain string, resolvers []string, serverPub []byte, 
 					lastErr = errors.New("empty response (server not reachable / subdomain not routed)")
 					continue
 				}
-				if err := VerifyServerHello(key, frames[0]); err != nil {
+				ver, err := VerifyServerHello(key, frames[0])
+				if err != nil {
 					lastErr = err
 					continue
+				}
+				if ver >= 2 {
+					ep.SetV2()
 				}
 				results <- hsResult{resolver, conn, nil}
 				return
@@ -845,6 +853,7 @@ type DNSServer struct {
 type serverSession struct {
 	ep       *Endpoint
 	key      []byte
+	version  int
 	lastSeen time.Time
 }
 
@@ -872,8 +881,8 @@ func (s *DNSServer) HandleQuery(wire []byte) []byte {
 		return nil
 	}
 	var downstream [][]byte
-	if cid, eph, herr := ParseClientHello(frame); herr == nil {
-		downstream = s.handleHello(cid, eph, q.Type, chunkBudget(&msg, q))
+	if cid, eph, ver, herr := ParseClientHello(frame); herr == nil {
+		downstream = s.handleHello(cid, eph, ver, q.Type, chunkBudget(&msg, q))
 	} else {
 		s.mu.Lock()
 		sess := s.sessions[string(clientID)]
@@ -959,7 +968,7 @@ func (s *DNSServer) HandleQuery(wire []byte) []byte {
 	return s.respond(&msg, q, packed)
 }
 
-func (s *DNSServer) handleHello(clientID [ClientIDSize]byte, eph [32]byte, qtype uint16, budget int) [][]byte {
+func (s *DNSServer) handleHello(clientID [ClientIDSize]byte, eph [32]byte, version int, qtype uint16, budget int) [][]byte {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.pruneLocked()
@@ -967,7 +976,7 @@ func (s *DNSServer) handleHello(clientID [ClientIDSize]byte, eph [32]byte, qtype
 		// Retried hello (lost response): re-seal with the existing
 		// session key instead of failing the handshake.
 		sess.lastSeen = time.Now()
-		hello, err := SealServerHello(sess.key)
+		hello, err := SealServerHello(sess.key, sess.version)
 		if err != nil {
 			return nil
 		}
@@ -987,11 +996,14 @@ func (s *DNSServer) handleHello(clientID [ClientIDSize]byte, eph [32]byte, qtype
 	}
 	// Downstream chunk must fit this record type's answer budget
 	// (CAA 700B vs TXT 1000B), parity frame included.
+	if version >= 2 {
+		ep.SetV2()
+	}
 	ep.SetChunk(downstreamChunkFor(budget))
 	ep.OnNewStream = func(st *Stream) { s.serveStream(st) }
-	s.sessions[string(clientID[:])] = &serverSession{ep: ep, key: key, lastSeen: time.Now()}
+	s.sessions[string(clientID[:])] = &serverSession{ep: ep, key: key, version: version, lastSeen: time.Now()}
 	log.Printf("smarttransport: handshake ok, session %x (%d active)", clientID[:4], len(s.sessions))
-	hello, err := SealServerHello(key)
+	hello, err := SealServerHello(key, version)
 	if err != nil {
 		return nil
 	}

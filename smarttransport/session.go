@@ -119,7 +119,7 @@ type Sender struct {
 	// resend queue can never starve new frames (the retransmit-flood
 	// collapse: unacked frames resent forever, ahead of everything,
 	// until the carrier throttled the whole session).
-	resendTurn   bool
+	resendTurn   int      // fresh frames since last resend (interleave 1:3)
 	lastStream   [3]uint8 // per-priority round-robin fairness
 	maxPayload   int      // coalesce queued small writes up to this (0 = off)
 	ackedWin     int      // frames ACK-pruned in current loss window
@@ -137,7 +137,7 @@ type Sender struct {
 // filled with resends and exit reads blocked — payload starved to
 // ACK-only despite an active download. 512 frames >> BDP
 // (~112KB at 3Mbps/300ms downstream) and inside ext-SACK range.
-const MaxUnacked = 512
+const MaxUnacked = 256
 
 type unackedFrame struct {
 	wire   []byte
@@ -255,16 +255,16 @@ func (s *Sender) Next() []byte {
 			hasFresh = true
 		}
 	}
-	if len(s.resendQ) > 0 && (s.resendTurn || !hasFresh) {
+	if len(s.resendQ) > 0 && (s.resendTurn >= 3 || !hasFresh) {
 		if s.pacer != nil && !s.pacer.Allow() {
 			return nil
 		}
-		s.resendTurn = false
+		s.resendTurn = 0
 		out := s.resendQ[0]
 		s.resendQ = s.resendQ[1:]
 		return out
 	}
-	s.resendTurn = true
+	s.resendTurn++
 	if len(s.unacked) >= MaxUnacked && len(s.pending) == 0 {
 		return nil // window full: retransmits/front above still drain
 	}
@@ -459,7 +459,11 @@ func (s *Sender) QueueRetransmits(now time.Time) int {
 	defer s.mu.Unlock()
 	n := 0
 	rto := s.rtoLocked()
-	// Oldest first, capped per scan: with cumulative ACK stuck at
+	// Oldest first, capped per scan (8, not 32: scans run every
+	// 50ms, so 32/scan allowed 640 duplicate resends/s — device
+	// client retransmits hit 100-200/s sustained, eating the
+	// query budget that should carry fresh data/polls): with
+	// cumulative ACK stuck at
 	// one lost gap frame, EVERY later frame expires together and
 	// the old scan queued up to 256 duplicates of frames the
 	// receiver already buffered (device journal: ~285 server
@@ -472,7 +476,7 @@ func (s *Sender) QueueRetransmits(now time.Time) int {
 	}
 	sort.Slice(seqs, func(i, j int) bool { return seqs[i] < seqs[j] })
 	for _, seq := range seqs {
-		if n >= 32 {
+		if n >= 8 {
 			break
 		}
 		u := s.unacked[seq]

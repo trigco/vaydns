@@ -909,6 +909,9 @@ func (s *DNSServer) HandleQuery(wire []byte) []byte {
 				hold = 60 * time.Millisecond
 			}
 			target := effectiveBudget(&msg, q) - 64
+			if ep.chunk > 0 && ep.chunk < target {
+				target = ep.chunk // one full frame fills the answer; waiting for two just adds latency
+			}
 			deadline := time.Now().Add(hold)
 			var firstData time.Time
 			for time.Now().Before(deadline) {
@@ -1083,6 +1086,11 @@ func (s *DNSServer) ServeUDP(ctx context.Context, addr string) error {
 			if cur.ServerQueries != prev.ServerQueries {
 				s.mu.Lock()
 				sessions := len(s.sessions)
+				var unacked, queuedB int
+				for _, sess := range s.sessions {
+					unacked += sess.ep.Unacked()
+					queuedB += sess.ep.QueuedBytes()
+				}
 				s.mu.Unlock()
 				// Windowed avg payload: cumulative-since-boot
 				// hid the real per-response size (device read
@@ -1092,11 +1100,11 @@ func (s *DNSServer) ServeUDP(ctx context.Context, addr string) error {
 				if d := cur.ServerResp - prev.ServerResp; d > 0 {
 					winAvg = (cur.ServerBytes - prev.ServerBytes) / d
 				}
-				log.Printf("smarttransport: telemetry recvQps=%d respQps=%d avgPayload=%dB budget=%dB retransmits=%d sessions=%d streams=%d",
+				log.Printf("smarttransport: telemetry recvQps=%d respQps=%d avgPayload=%dB budget=%dB retransmits=%d sessions=%d streams=%d unacked=%d queuedB=%d",
 					(cur.ServerQueries-prev.ServerQueries)/2,
 					(cur.ServerResp-prev.ServerResp)/2,
 					winAvg, s.lastBudget.Load(), cur.Retransmits, sessions,
-					atomic.LoadInt64(&s.activeStreams))
+					atomic.LoadInt64(&s.activeStreams), unacked, queuedB)
 			}
 			prev = cur
 		}

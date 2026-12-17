@@ -50,7 +50,11 @@ func NewEndpoint(key []byte, serverSide bool, qps float64) (*Endpoint, error) {
 	}
 	snd := NewSender(codec, pacer, fecGroup, recv)
 	if serverSide {
-		snd.extSackBytes = 16 // upstream in-flight window is small
+		// ExtSACK must cover the whole in-flight window both ways:
+		// 16B (128 seqs) vs a 512-frame window left upstream frames
+		// beyond gap+128 unpruned, RTO-resent as duplicates at
+		// 100+/s on device while answers went ACK-only.
+		snd.extSackBytes = 64
 	}
 	return &Endpoint{
 		codec: codec, recv: recv, serverSide: serverSide,
@@ -310,6 +314,14 @@ func (s *Stream) WriteChunked(p []byte, chunk int) (int, error) {
 	}
 	total := len(p)
 	atomic.AddInt64(&s.ep.bytesUp, int64(total))
+	// Small writes are TCP ACKs / requests / DNS: always high
+	// priority, never demoted by the bulk heuristic and never
+	// AQM-blocked. The old heuristic counted ACK bytes toward
+	// 'written', so a download stream's ACKs turned Bulk after
+	// 256KB, queued behind upload bulk, and the AQM cap blocked
+	// io.Copy — exit TCP window closed, server queue starved,
+	// answers went ACK-only (~50B) at 1000 qps on device.
+	smallWrite := total <= 512 && !s.prioSet
 	// AQM backpressure by queued BYTES, checked per chunk: the old
 	// 512-frame cap let ~450KB of downstream queue ahead of the
 	// carrier budget = ~1.8s bufferbloat (device loaded latency
@@ -333,7 +345,9 @@ func (s *Stream) WriteChunked(p []byte, chunk int) (int, error) {
 		s.written += int64(n)
 		w := s.written
 		s.mu.Unlock()
-		if !s.prioSet {
+		if smallWrite {
+			s.prio = PriorityHigh
+		} else if !s.prioSet {
 			switch {
 			case w <= 8*1024:
 				s.prio = PriorityHigh
@@ -347,7 +361,7 @@ func (s *Stream) WriteChunked(p []byte, chunk int) (int, error) {
 		// the cap: v0.8.36's 48KB upstream cap blocked ACKs behind
 		// upload bulk, stalling the download window (loaded
 		// latency 1.2s, FAST 440Kbps). Downstream stays capped.
-		if !(chunk <= 200 && s.prio == PriorityHigh) {
+		if !(smallWrite && chunk <= 200) && !(chunk <= 200 && s.prio == PriorityHigh) {
 			for s.ep.sender.QueuedBytes() > capBytes && !s.ep.closed {
 				time.Sleep(2 * time.Millisecond)
 			}

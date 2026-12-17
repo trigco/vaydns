@@ -596,3 +596,33 @@ func TestV2PerStreamDeliveryAndWindow(t *testing.T) {
 		t.Fatalf("stream2 delivered %d bytes, want 1200 despite stream1 gap", n)
 	}
 }
+
+// Small writes (TCP ACKs) must stay high priority even after the
+// stream's bulk heuristic demotes it: demoted ACKs queued behind
+// upload bulk and AQM-blocked io.Copy, starving exit data until
+// answers went ACK-only on device.
+func TestSmallWriteStaysHighPriority(t *testing.T) {
+	key := make([]byte, 32)
+	ep, err := NewEndpoint(key, false, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ep.SetChunk(109)
+	st, err := ep.OpenStream()
+	if err != nil {
+		t.Fatal(err)
+	}
+	st.written = 300 * 1024 // past bulk demotion threshold
+	if _, err := st.Write(make([]byte, 52)); err != nil { // TCP ACK-sized
+		t.Fatal(err)
+	}
+	if st.prio != PriorityHigh {
+		t.Fatalf("small write prio %v want High", st.prio)
+	}
+	ep.sender.mu.Lock()
+	hi := len(ep.sender.queues[PriorityHigh])
+	ep.sender.mu.Unlock()
+	if hi == 0 {
+		t.Fatal("small write not queued high priority")
+	}
+}

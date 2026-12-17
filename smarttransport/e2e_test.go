@@ -500,3 +500,96 @@ func TestE2ELossyRTTThroughput(t *testing.T) {
 		t.Fatalf("throughput %.0f KB/s below 200 KB/s floor (poll/worker ceiling regression)", kbps)
 	}
 }
+
+// Every Smart record type end-to-end (owner: Smart record picked on
+// main Records page): handshake + 2KB echo per type. Name-based
+// carriers are slow (~69B chunk) but must not stall.
+func TestE2EAllSmartRecords(t *testing.T) {
+	for i, rec := range SmartRecords {
+		t.Run(rec, func(t *testing.T) {
+			var priv [32]byte
+			rand.Read(priv[:])
+			pub, err := curve25519.X25519(priv[:], curve25519.Basepoint)
+			if err != nil {
+				t.Fatal(err)
+			}
+			echo, err := net.Listen("tcp", "127.0.0.1:0")
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer echo.Close()
+			go func() {
+				for {
+					c, err := echo.Accept()
+					if err != nil {
+						return
+					}
+					go io.Copy(c, c)
+				}
+			}()
+			srv, err := NewDNSServer("st.example.bond", priv[:], "")
+			if err != nil {
+				t.Fatal(err)
+			}
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			client, err := NewDNSClientWithRoundTripRecord(
+				"st.example.bond", pub, 5000, rec, srv.HandleQuery)
+			if err != nil {
+				t.Fatal(err)
+			}
+			go client.Run(ctx)
+			addr := net.JoinHostPort("127.0.0.1",
+				string(rune('0'+0))+itoa(11100+i))
+			go ServeSocks(ctx, addr, client.Endpoint())
+			time.Sleep(50 * time.Millisecond)
+			conn, err := net.DialTimeout("tcp", addr, 5*time.Second)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer conn.Close()
+			conn.SetDeadline(time.Now().Add(30 * time.Second))
+			conn.Write([]byte{5, 1, 0})
+			if _, err := io.ReadFull(conn, make([]byte, 2)); err != nil {
+				t.Fatal(err)
+			}
+			_, portStr, _ := net.SplitHostPort(echo.Addr().String())
+			var port int
+			for _, ch := range portStr {
+				port = port*10 + int(ch-'0')
+			}
+			conn.Write([]byte{5, 1, 0, 1, 127, 0, 0, 1,
+				byte(port >> 8), byte(port)})
+			reply := make([]byte, 10)
+			if _, err := io.ReadFull(conn, reply); err != nil {
+				t.Fatal("socks reply:", err)
+			}
+			msg := make([]byte, 2048)
+			for j := range msg {
+				msg[j] = byte(j % 251)
+			}
+			go conn.Write(msg)
+			got := make([]byte, len(msg))
+			if _, err := io.ReadFull(conn, got); err != nil {
+				t.Fatal("echo read:", err)
+			}
+			for j := range msg {
+				if got[j] != msg[j] {
+					t.Fatalf("echo mismatch at %d got %v want %v", j, got[max(0, j-10):j+20], msg[max(0, j-10):j+20])
+				}
+			}
+		})
+	}
+}
+
+func itoa(n int) string {
+	if n == 0 {
+		return "0"
+	}
+	var b []byte
+	for n > 0 {
+		b = append([]byte{byte('0' + n%10)}, b...)
+		n /= 10
+	}
+	return string(b)
+}

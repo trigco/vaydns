@@ -83,7 +83,7 @@ func (e *Endpoint) Stats() (up, down int64, activeStreams int) {
 // would stall the stream until RTO retransmit).
 func (e *Endpoint) RequeueFront(wire []byte) {
 	e.sender.mu.Lock()
-	e.sender.resendQ = append([][]byte{wire}, e.sender.resendQ...)
+	e.sender.front = append([][]byte{wire}, e.sender.front...)
 	e.sender.mu.Unlock()
 }
 
@@ -139,10 +139,16 @@ func (e *Endpoint) OpenStream() (*Stream, error) {
 // SetChunk sets the default stream Write chunk size. The client sets
 // it from the query-name capacity of its domain (see DNSClient).
 func (e *Endpoint) SetChunk(n int) {
-	if n >= 64 {
+	if n >= 32 { // name-based carriers chunk ~52B
 		e.chunk = n
 		e.sender.mu.Lock()
 		e.sender.maxPayload = n
+		// Name-based carriers chunk ~64B: a parity frame (130B)
+		// costs a whole extra answer and its requeue ordering
+		// corrupts recovery; retransmit alone is cheaper there.
+		if n < 100 {
+			e.sender.fec = nil
+		}
 		e.sender.mu.Unlock()
 	}
 }

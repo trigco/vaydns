@@ -810,6 +810,10 @@ func encodePayloadAsName(p []byte, domain Name) ([]byte, error) {
 
 	encoded := make([]byte, base32Encoding.EncodedLen(len(p)))
 	base32Encoding.Encode(encoded, p)
+	// NoPadding Encode leaves zero bytes in the tail of the final
+	// partial quantum; trim to the significant characters or the
+	// name labels carry NULs and decode corrupts the payload.
+	encoded = encoded[:(len(p)*8+4)/5]
 	encoded = bytes.ToLower(encoded)
 
 	var labels [][]byte

@@ -34,6 +34,9 @@ func newFECEncoder(groupSize int) *fecEncoder {
 // add buffers a data frame; when the group is full it returns the parity
 // frame to send after the data frames.
 func (e *fecEncoder) add(f Frame) *Frame {
+	// Copy: sender queue coalescing/resize may append into the
+	// payload's underlying array after this frame is sealed.
+	f.Payload = append([]byte(nil), f.Payload...)
 	e.members = append(e.members, f)
 	if len(e.members) < e.groupSize {
 		return nil

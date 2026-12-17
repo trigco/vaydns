@@ -107,6 +107,7 @@ type Sender struct {
 	fec     *fecEncoder // nil = no FEC (upstream)
 	recv    *Receiver   // for piggyback ACK state
 	pending [][]byte    // sealed parity waiting for pacing budget
+	front   [][]byte    // requeued frames that did not fit a response; strict order
 	unacked map[uint32]unackedFrame
 	resendQ [][]byte
 	srtt    time.Duration // measured ACK round-trip (first tries only)
@@ -169,7 +170,8 @@ func (s *Sender) Queue(stream uint8, prio Priority, payload []byte) {
 		if len(q) > 0 {
 			last := &q[len(q)-1]
 			if last.stream == stream && !last.fin && len(last.payload)+len(payload) <= s.maxPayload {
-				last.payload = append(last.payload, payload...)
+				merged := make([]byte, 0, len(last.payload)+len(payload))
+				last.payload = append(append(merged, last.payload...), payload...)
 				return
 			}
 		}
@@ -187,6 +189,11 @@ func (s *Sender) Next() []byte {
 	// Retransmits alternate with fresh data (see resendTurn): a
 	// resend queue built up over a lossy minute must not monopolise
 	// the query budget while new stream data waits behind it.
+	if len(s.front) > 0 {
+		out := s.front[0]
+		s.front = s.front[1:]
+		return out
+	}
 	hasFresh := len(s.pending) > 0
 	for _, q := range s.queues {
 		if len(q) > 0 {
@@ -241,19 +248,28 @@ func (s *Sender) Next() []byte {
 	// every frame fills the current answer budget.
 	if s.maxPayload > 0 && !q.fin {
 		if len(q.payload) > s.maxPayload {
-			rest := queued{stream: q.stream, priority: q.priority, payload: q.payload[s.maxPayload:]}
-			q.payload = q.payload[:s.maxPayload]
+			// Copy both halves: sharing the underlying array let a
+			// later coalesce/merge append overwrite the rest bytes
+			// (name-carrier chunk64 corruption in e2e).
+			rest := queued{stream: q.stream, priority: q.priority,
+				payload: append([]byte(nil), q.payload[s.maxPayload:]...)}
+			q.payload = append([]byte(nil), q.payload[:s.maxPayload]...)
 			s.queues[q.priority] = append([]queued{rest}, s.queues[q.priority]...)
 		} else {
-			kept := s.queues[q.priority][:0]
-			for _, item := range s.queues[q.priority] {
-				if item.stream == q.stream && !item.fin && len(q.payload)+len(item.payload) <= s.maxPayload {
-					q.payload = append(q.payload, item.payload...)
-				} else {
-					kept = append(kept, item)
+			// Merge only CONSECUTIVE head items of the same stream:
+			// scanning past an intervening item reorders stream
+			// bytes (84/30/84/30 queue merged the two 30s around
+			// the second 84 — e2e corruption at small chunks).
+			for len(s.queues[q.priority]) > 0 {
+				item := s.queues[q.priority][0]
+				if item.stream != q.stream || item.fin ||
+					len(q.payload)+len(item.payload) > s.maxPayload {
+					break
 				}
+				merged := make([]byte, 0, len(q.payload)+len(item.payload))
+				q.payload = append(append(merged, q.payload...), item.payload...)
+				s.queues[q.priority] = s.queues[q.priority][1:]
 			}
-			s.queues[q.priority] = kept
 		}
 	}
 	if s.pacer != nil && !s.pacer.Allow() {
@@ -405,6 +421,9 @@ func (s *Sender) QueuedBytes() int {
 	for _, f := range s.resendQ {
 		n += len(f)
 	}
+	for _, f := range s.front {
+		n += len(f)
+	}
 	return n
 }
 
@@ -423,7 +442,7 @@ func (s *Sender) LastAck() time.Time {
 func (s *Sender) Queued() int {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	n := len(s.pending) + len(s.resendQ)
+	n := len(s.pending) + len(s.resendQ) + len(s.front)
 	for _, q := range s.queues {
 		n += len(q)
 	}
@@ -558,7 +577,7 @@ func (r *Receiver) Accept(f Frame) []Frame {
 		return nil // gap too large; retransmit will recover it later
 	}
 	r.buffered[f.Seq] = f
-	r.seen[f.Seq] = f.Payload
+	r.seen[f.Seq] = append([]byte(nil), f.Payload...)
 	var out []Frame
 	for {
 		next, ok := r.buffered[r.next]

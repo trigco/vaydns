@@ -37,22 +37,62 @@ const MaxDownstreamPayload = 1100 // legacy MTU 1400 answers pass Md carrier at 
 // answers (base64 inflates by 4/3, plus CAA tag overhead).
 const MaxDownstreamPayloadCAA = 700
 
-// RecordType resolves a smart-transport record name ("txt"/"caa").
+// SmartRecords lists every record type Smart can carry downstream:
+// all 34 single-RR types from the legacy catalogue (A/AAAA are
+// multi-RR and deferred). Owner request 2026-12-17: record choice
+// lives on the main Records page, so Smart must accept whatever
+// the user picks there.
+var SmartRecords = []string{
+	"TXT", "NULL", "CNAME", "MX", "NS", "SRV", "CAA", "PTR",
+	"DNAME", "KX", "AFSDB", "RT", "NAPTR", "RP", "MINFO", "SOA",
+	"NSEC", "RRSIG", "TLSA", "SMIMEA", "SSHFP", "CERT", "DS",
+	"DNSKEY", "OPENPGPKEY", "DHCID", "IPSECKEY", "CSYNC", "ZONEMD",
+	"SVCB", "HTTPS", "URI", "HINFO", "SPF",
+}
+
+// RecordType resolves a smart-transport record name (any of
+// SmartRecords, case-insensitive; "" = TXT).
 func RecordType(record string) (uint16, error) {
-	switch strings.ToLower(strings.TrimSpace(record)) {
-	case "", "txt":
-		return dns.RRTypeTXT, nil
-	case "caa":
-		return dns.RRTypeCAA, nil
+	name := strings.ToUpper(strings.TrimSpace(record))
+	if name == "" {
+		name = "TXT"
 	}
-	return 0, fmt.Errorf("smarttransport: unsupported record %q (txt or caa)", record)
+	for _, r := range SmartRecords {
+		if r == name {
+			return dns.ParseRecordType(strings.ToLower(name))
+		}
+	}
+	return 0, fmt.Errorf("smarttransport: unsupported record %q", record)
+}
+
+// carrier classes for downstream budgeting.
+func isNameBased(qtype uint16) bool {
+	_, _, ok := dns.NameBasedHeader(qtype)
+	return ok
+}
+
+// isBase64Text: CAA/URI values are text; raw binary gets mangled by
+// some resolvers, so payload travels base64 (4/3 inflation).
+func isBase64Text(qtype uint16) bool {
+	return qtype == dns.RRTypeCAA || qtype == dns.RRTypeURI
 }
 
 func downstreamBudget(qtype uint16) int {
-	if qtype == dns.RRTypeCAA {
+	switch {
+	case isNameBased(qtype):
+		// Payload is base32 in an RDATA name capped at 255 wire
+		// bytes incl. the smart-domain suffix: ~145B packed.
+		// Stealth/slow carrier (~7% of TXT per query).
+		return 140 // packed cap: base32 name + suffix stays <255 wire
+	case isBase64Text(qtype):
 		return MaxDownstreamPayloadCAA
+	case qtype == dns.RRTypeHINFO:
+		return 510 // two character-strings, hard cap
+	case qtype == dns.RRTypeSVCB || qtype == dns.RRTypeHTTPS:
+		return MaxDownstreamPayload - 24 // SvcParam overhead
+	default: // TXT/SPF + header+raw binary types
+		return MaxDownstreamPayload
 	}
-	return MaxDownstreamPayload
 }
 
 // downstreamChunk is the largest stream payload whose sealed frame
@@ -70,8 +110,10 @@ func downstreamChunkFor(budget int) int {
 	if chunk > 1024 {
 		chunk = 1024
 	}
-	if chunk < 128 {
-		chunk = 128
+	if chunk < 24 {
+		// Name-based carriers budget ~110-128B: chunk ~34-52B.
+		// A higher floor seals parity frames that never fit.
+		chunk = 24
 	}
 	return chunk
 }
@@ -109,34 +151,48 @@ func effectiveBudget(msg *dns.Message, q dns.Question) int {
 	}
 	overhead += nameLen
 	avail := optSize - overhead
-	if q.Type == dns.RRTypeCAA {
-		avail = avail * 3 / 4 // base64 inflation in the CAA value
+	if isBase64Text(q.Type) {
+		avail = avail * 3 / 4 // base64 inflation in the text value
+	}
+	if isNameBased(q.Type) {
+		// Wire answer is bigger than packed payload (base32 name
+		// + suffix); EDNS cap must cover the encoded form.
+		if enc := avail * 5 / 8; enc < budget {
+			budget = enc
+		}
 	}
 	if avail < budget {
 		budget = avail
 	}
-	if budget < 160 {
+	if budget < 160 && !isNameBased(q.Type) {
 		budget = 160
+	}
+	if budget < 96 && !isNameBased(q.Type) {
+		budget = 96 // one small frame + poll must always fit
 	}
 	return budget
 }
 
-func encodeAnswerData(qtype uint16, payload []byte) []byte {
-	if qtype == dns.RRTypeCAA {
-		return dns.EncodeRDataCAA([]byte(base64.StdEncoding.EncodeToString(payload)))
+func encodeAnswerData(qtype uint16, payload []byte, domain dns.Name) []byte {
+	if isBase64Text(qtype) {
+		payload = []byte(base64.StdEncoding.EncodeToString(payload))
 	}
-	return dns.EncodeRDataTXT(payload)
+	data, err := dns.EncodeRDataForType(qtype, payload, domain)
+	if err != nil {
+		return dns.EncodeRDataTXT(payload)
+	}
+	return data
 }
 
-func decodeAnswerData(qtype uint16, data []byte) ([]byte, error) {
-	if qtype == dns.RRTypeCAA {
-		v, err := dns.DecodeRDataCAA(data)
-		if err != nil {
-			return nil, err
-		}
+func decodeAnswerData(qtype uint16, data []byte, domain dns.Name) ([]byte, error) {
+	v, err := dns.DecodeRDataForType(qtype, data, domain)
+	if err != nil {
+		return nil, err
+	}
+	if isBase64Text(qtype) {
 		return base64.StdEncoding.DecodeString(strings.TrimSpace(string(v)))
 	}
-	return dns.DecodeRDataTXT(data)
+	return v, nil
 }
 
 func encodeQueryName(clientID, frame []byte, domain dns.Name) (dns.Name, error) {
@@ -405,7 +461,7 @@ func (c *DNSClient) queryOn(conn *net.UDPConn, frame []byte, timeout time.Durati
 	}
 	for _, ans := range resp.Answer {
 		if ans.Type == c.qtype {
-			return decodeAnswerData(c.qtype, ans.Data)
+			return decodeAnswerData(c.qtype, ans.Data, c.domain)
 		}
 	}
 	return nil, nil
@@ -673,7 +729,7 @@ func (s *DNSServer) HandleQuery(wire []byte) []byte {
 		// the session. Sender splits/merges queued payloads to the
 		// current size at seal time, so resizing is safe.
 		ep.SetChunk(downstreamChunkFor(budget))
-		for budget > 64 {
+		for budget > 32 {
 			next := ep.NextOutbound()
 			if next == nil {
 				break
@@ -764,7 +820,7 @@ func (s *DNSServer) respond(req *dns.Message, q dns.Question, payload []byte) []
 	if payload != nil {
 		resp.Answer = []dns.RR{{
 			Name: q.Name, Type: q.Type, Class: dns.ClassIN, TTL: 0,
-			Data: encodeAnswerData(q.Type, payload),
+			Data: encodeAnswerData(q.Type, payload, s.domain),
 		}}
 	}
 	// Echo EDNS OPT when the requester sent one (resolver expects it

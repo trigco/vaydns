@@ -48,9 +48,13 @@ func NewEndpoint(key []byte, serverSide bool, qps float64) (*Endpoint, error) {
 	if qps > 0 {
 		pacer = NewPacer(qps)
 	}
+	snd := NewSender(codec, pacer, fecGroup, recv)
+	if serverSide {
+		snd.extSackBytes = 16 // upstream in-flight window is small
+	}
 	return &Endpoint{
 		codec: codec, recv: recv, serverSide: serverSide,
-		sender:  NewSender(codec, pacer, fecGroup, recv),
+		sender:  snd,
 		streams: map[uint8]*Stream{}, nextID: 1, chunk: 100,
 		closedIDs: map[uint8]time.Time{},
 	}, nil
@@ -70,6 +74,11 @@ func (e *Endpoint) HandleWire(wire []byte) error {
 		e.moreDataUntil.Store(time.Now().Add(600 * time.Millisecond).UnixNano())
 	}
 	e.sender.OnAck(f.Ack, f.Sack)
+	if f.Type == TypePoll && len(f.Payload) > 5 && f.Payload[0] == 'S' {
+		next := uint32(f.Payload[1])<<24 | uint32(f.Payload[2])<<16 |
+			uint32(f.Payload[3])<<8 | uint32(f.Payload[4])
+		e.sender.OnExtSack(next, f.Payload[5:])
+	}
 	for _, d := range e.recv.Accept(f) {
 		e.deliver(d)
 	}
@@ -220,6 +229,9 @@ func (e *Endpoint) MoreData() bool {
 }
 
 func (e *Endpoint) Queued() int { return e.sender.Queued() }
+
+// QueuedBytes is payload bytes waiting to transmit (hold-to-fill).
+func (e *Endpoint) QueuedBytes() int { return e.sender.QueuedBytes() }
 
 // Retransmits is the cumulative fast+RTO retransmit count
 // (telemetry: share of queries spent resending old frames).

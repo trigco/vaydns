@@ -124,7 +124,22 @@ func downstreamChunkFor(budget int) int {
 // a larger answer is truncated away and the session shows
 // Connected with zero traffic. The resolver's own OPT size in the
 // query it forwards to us is the authoritative cap.
+// effectiveBudget is the pack budget for THIS query's answer.
+// Poll names are ~110 chars shorter than data names, and most
+// downstream answers ride poll queries: forcing the long-name
+// assumption here (the old code) threw away ~110B of every poll
+// answer. Chunk sizing still assumes the long name via
+// chunkBudget, so frames sealed for data-query answers also fit
+// poll answers; packing just fits more of them per answer.
 func effectiveBudget(msg *dns.Message, q dns.Question) int {
+	return budgetFor(msg, q, false)
+}
+
+func chunkBudget(msg *dns.Message, q dns.Question) int {
+	return budgetFor(msg, q, true)
+}
+
+func budgetFor(msg *dns.Message, q dns.Question, longName bool) int {
 	budget := downstreamBudget(q.Type)
 	optSize := 512
 	for _, rr := range msg.Additional {
@@ -142,12 +157,8 @@ func effectiveBudget(msg *dns.Message, q dns.Question) int {
 	for _, label := range q.Name {
 		nameLen += len(label) + 1
 	}
-	// Poll names are ~180 chars shorter than data names; sizing the
-	// chunk from the current name made it flip per query and frames
-	// sealed for a poll budget did not fit data-query responses
-	// (requeue + ACK-only waste). Assume the long name always.
-	if nameLen < 240 {
-		nameLen = 240
+	if longName && nameLen < 240 {
+		nameLen = 240 // chunk must fit data-query answers too
 	}
 	overhead += nameLen
 	avail := optSize - overhead
@@ -302,6 +313,47 @@ type DNSClient struct {
 	rtConcurrent bool                     // roundTrip safe for concurrent workers (harness)
 	mu           sync.Mutex
 	tele         teleCounters
+}
+
+// resolverPacer is one resolver's AIMD query budget. A fixed
+// 1000 qps split blindly across 2 Google resolvers hit their
+// per-IP rate limit (device telemetry: errors 56 -> 6456 in 28s,
+// recvQps 1000 -> ~730). Each resolver now finds its own safe
+// rate: additive increase while clean, multiplicative decrease
+// when timeouts spike. The shared sender pacer still caps TOTAL
+// qps at the carrier budget, so a healthy resolver can take share
+// from a throttled one but the session never floods the carrier.
+type resolverPacer struct {
+	pacer *Pacer
+	share float64 // fair share = total/N; gate only below this
+	ok    atomic.Int64
+	err   atomic.Int64
+}
+
+// aimdStep adjusts qps from one window of outcomes. Pure for tests.
+// Lossy carrier paths run ~10% query timeouts normally, so only
+// spike-level loss (>20%) cuts hard; ordinary loss still grows.
+func aimdStep(qps float64, ok, err int64, maxQPS float64) float64 {
+	total := ok + err
+	if total < 20 {
+		return qps
+	}
+	rate := float64(err) / float64(total)
+	switch {
+	case rate > 0.20:
+		qps *= 0.75
+	case rate > 0.12:
+		qps *= 0.9
+	default:
+		qps += 20 // additive increase per 500ms window
+	}
+	if qps < 100 {
+		qps = 100
+	}
+	if qps > maxQPS {
+		qps = maxQPS
+	}
+	return qps
 }
 
 // NewDNSClientWithRoundTrip is NewDNSClient over an in-memory DNS
@@ -566,11 +618,21 @@ func (c *DNSClient) Run(ctx context.Context) {
 	}
 	var lastActivity atomic.Int64
 	lastActivity.Store(time.Now().UnixNano())
-	var qOK, qErr atomic.Int64
+	// Per-resolver AIMD pacers (see resolverPacer). Workers pin to
+	// one resolver and draw from its budget before querying.
+	resolvers := c.resolvers
+	if len(resolvers) == 0 {
+		resolvers = []string{c.resolver}
+	}
+	var rpacs []*resolverPacer
 	if c.ep.sender.pacer != nil {
 		maxQPS := c.ep.sender.pacer.QPS()
+		share := maxQPS / float64(len(resolvers))
+		for range resolvers {
+			rpacs = append(rpacs, &resolverPacer{pacer: NewPacer(share), share: share})
+		}
 		go func() {
-			t := time.NewTicker(time.Second)
+			t := time.NewTicker(500 * time.Millisecond)
 			defer t.Stop()
 			for {
 				select {
@@ -578,23 +640,15 @@ func (c *DNSClient) Run(ctx context.Context) {
 					return
 				case <-t.C:
 				}
-				ok, err := qOK.Swap(0), qErr.Swap(0)
-				cur := c.ep.sender.pacer.QPS()
-				switch {
-				case err > 20 && err > ok*3:
-					// Majority dropping: back off gently. The old
-					// err*4>ok halving collapsed pacing to the 150
-					// floor on ordinary lossy carrier paths (20%
-					// timeouts is normal there), throttling Smart
-					// to a fraction of legacy speed.
-					c.ep.sender.pacer.SetQPS(max(cur*0.85, 400))
-				case ok > 50 && cur < maxQPS:
-					c.ep.sender.pacer.SetQPS(min(cur*1.25, maxQPS))
+				for _, rp := range rpacs {
+					ok, err := rp.ok.Swap(0), rp.err.Swap(0)
+					rp.pacer.SetQPS(aimdStep(rp.pacer.QPS(), ok, err, maxQPS))
 				}
 			}
 		}()
 	}
 	var lastPoll atomic.Int64
+	var emptyStreak atomic.Int64    // consecutive empty/ACK-only answers
 	var lastDownstream atomic.Int64 // last response carrying data frames
 	var wg sync.WaitGroup
 	for w := 0; w < workers; w++ {
@@ -602,15 +656,19 @@ func (c *DNSClient) Run(ctx context.Context) {
 		go func(id int) {
 			defer wg.Done()
 			conn := c.conn
+			ridx := 0
+			for i, r := range resolvers {
+				if r == c.resolver {
+					ridx = i
+				}
+			}
 			if c.roundTrip == nil && id > 0 {
 				// Round-robin across reachable resolvers: each
 				// worker pins to one resolver, spreading the
 				// shared qps budget so no single resolver's
 				// rate limit caps the session.
-				resolver := c.resolver
-				if len(c.resolvers) > 0 {
-					resolver = c.resolvers[id%len(c.resolvers)]
-				}
+				ridx = id % len(resolvers)
+				resolver := resolvers[ridx]
 				raddr, err := net.ResolveUDPAddr("udp", resolver)
 				if err != nil {
 					return
@@ -665,6 +723,21 @@ func (c *DNSClient) Run(ctx context.Context) {
 						interval = int64(1 * time.Millisecond)
 					case sinceData < 2*time.Second:
 						interval = int64(10 * time.Millisecond)
+					default:
+						// Zero-waste polling: no MoreData, nothing
+						// unacked/queued, downstream quiet — empty
+						// polls only burn resolver quota (device:
+						// sentQps=1000 at avgPayload=30B). Back off
+						// exponentially 50ms -> 500ms on empty
+						// answers; MoreData/data resets instantly.
+						shift := emptyStreak.Load()
+						if shift > 4 {
+							shift = 4
+						}
+						interval = int64(50*time.Millisecond) << uint(shift)
+						if interval > int64(500*time.Millisecond) {
+							interval = int64(500 * time.Millisecond)
+						}
 					}
 					now := time.Now().UnixNano()
 					last := lastPoll.Load()
@@ -692,19 +765,46 @@ func (c *DNSClient) Run(ctx context.Context) {
 				if qTimeout > 800*time.Millisecond {
 					qTimeout = 800 * time.Millisecond
 				}
+				// Gate only when AIMD cut this resolver below its
+				// fair share: at/above share, equal worker pinning
+				// + the global pacer already bound its rate, and
+				// token-waiting 256 workers just adds sleep
+				// granularity loss (harness 473 -> 427 KB/s).
+				if rpacs != nil && rpacs[ridx].pacer.QPS() < rpacs[ridx].share {
+					rp := rpacs[ridx]
+					for !rp.pacer.Allow() {
+						select {
+						case <-ctx.Done():
+							return
+						default:
+						}
+						time.Sleep(time.Millisecond)
+					}
+				}
 				resp, err := c.queryOn(conn, frame, qTimeout)
 				if err != nil {
-					qErr.Add(1)
-					time.Sleep(50 * time.Millisecond)
+					if rpacs != nil {
+						rpacs[ridx].err.Add(1)
+					}
+					// errors = query timeout (response lost or
+					// >400-800ms); frame recovery is FEC/
+					// retransmit's job. Short pause only: 50ms
+					// parked workers and cut in-flight queries.
+					time.Sleep(10 * time.Millisecond)
 					continue
 				}
-				qOK.Add(1)
+				if rpacs != nil {
+					rpacs[ridx].ok.Add(1)
+				}
 				frames := unpackFrames(resp)
 				if len(frames) > 0 {
 					lastActivity.Store(time.Now().UnixNano())
 				}
 				if len(resp) > 64 { // data frames, not ACK-only
 					lastDownstream.Store(time.Now().UnixNano())
+					emptyStreak.Store(0)
+				} else {
+					emptyStreak.Add(1)
 				}
 				for _, f := range frames {
 					c.ep.HandleWire(f)
@@ -739,6 +839,7 @@ type DNSServer struct {
 	lastPrune     time.Time
 	activeStreams int64
 	tele          teleCounters
+	lastBudget    atomic.Int64 // last effective pack budget (telemetry)
 }
 
 type serverSession struct {
@@ -772,7 +873,7 @@ func (s *DNSServer) HandleQuery(wire []byte) []byte {
 	}
 	var downstream [][]byte
 	if cid, eph, herr := ParseClientHello(frame); herr == nil {
-		downstream = s.handleHello(cid, eph, q.Type, effectiveBudget(&msg, q))
+		downstream = s.handleHello(cid, eph, q.Type, chunkBudget(&msg, q))
 	} else {
 		s.mu.Lock()
 		sess := s.sessions[string(clientID)]
@@ -785,25 +886,34 @@ func (s *DNSServer) HandleQuery(wire []byte) []byte {
 		}
 		ep := sess.ep
 		ep.HandleWire(frame)
-		// Long-poll: if no downstream is queued yet, wait briefly
-		// for the exit to produce some instead of answering empty.
-		// 128 client workers otherwise race ahead of the exit and
-		// burn the qps budget on ACK-only responses (harness:
-		// 770 queries for 256KB = 340B/query). Legacy/dnstt-style
-		// servers hold the response; 30ms is well inside resolver
-		// timeouts and adds no latency when data is ready.
-		if ep.Queued() == 0 {
-			// Hold longer when streams are active: an empty ACK
-			// answer wastes a whole query from the carrier budget
-			// (harness bytes/query was ~340 of ~886 possible).
-			// dnstt/Slipstream-style long-poll: return the moment
-			// data queues, so latency does not increase.
+		// Hold-to-fill long-poll: 1000 queries/s race ahead of the
+		// exit, so most answers carried one small frame or ACK-only
+		// (device telemetry: ~310B packed/response at 1000 resp/s
+		// despite a ~900B budget). Wait briefly for the queue to
+		// fill the answer budget before draining; return at once
+		// when full. Cap 60ms active / 30ms idle — well inside
+		// resolver timeouts, negligible vs 3s loaded latency, and
+		// bytes/query is the speed multiplier under the qps cap.
+		{
 			hold := 30 * time.Millisecond
 			if _, _, active := ep.Stats(); active > 0 {
 				hold = 60 * time.Millisecond
 			}
+			target := effectiveBudget(&msg, q) - 64
 			deadline := time.Now().Add(hold)
-			for ep.Queued() == 0 && time.Now().Before(deadline) {
+			var firstData time.Time
+			for time.Now().Before(deadline) {
+				qb := ep.QueuedBytes()
+				if qb >= target {
+					break
+				}
+				if qb > 0 {
+					if firstData.IsZero() {
+						firstData = time.Now()
+					} else if time.Since(firstData) > 25*time.Millisecond {
+						break // burst done arriving; don't add latency
+					}
+				}
 				time.Sleep(2 * time.Millisecond)
 			}
 		}
@@ -821,7 +931,8 @@ func (s *DNSServer) HandleQuery(wire []byte) []byte {
 		// meant one small-OPT query permanently shrank frames for
 		// the session. Sender splits/merges queued payloads to the
 		// current size at seal time, so resizing is safe.
-		ep.SetChunk(downstreamChunkFor(budget))
+		ep.SetChunk(downstreamChunkFor(chunkBudget(&msg, q)))
+		s.lastBudget.Store(int64(budget))
 		for budget > 32 {
 			next := ep.NextOutbound()
 			if next == nil {
@@ -961,10 +1072,18 @@ func (s *DNSServer) ServeUDP(ctx context.Context, addr string) error {
 				s.mu.Lock()
 				sessions := len(s.sessions)
 				s.mu.Unlock()
-				log.Printf("smarttransport: telemetry recvQps=%d respQps=%d avgPayload=%dB retransmits=%d sessions=%d streams=%d",
+				// Windowed avg payload: cumulative-since-boot
+				// hid the real per-response size (device read
+				// 250-370B while instantaneous was ~310B and
+				// early idle ACKs diluted it for minutes).
+				var winAvg int64
+				if d := cur.ServerResp - prev.ServerResp; d > 0 {
+					winAvg = (cur.ServerBytes - prev.ServerBytes) / d
+				}
+				log.Printf("smarttransport: telemetry recvQps=%d respQps=%d avgPayload=%dB budget=%dB retransmits=%d sessions=%d streams=%d",
 					(cur.ServerQueries-prev.ServerQueries)/2,
 					(cur.ServerResp-prev.ServerResp)/2,
-					cur.AvgPayload(), cur.Retransmits, sessions,
+					winAvg, s.lastBudget.Load(), cur.Retransmits, sessions,
 					atomic.LoadInt64(&s.activeStreams))
 			}
 			prev = cur

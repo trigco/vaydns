@@ -144,7 +144,8 @@ func runSmart(ctx context.Context, cfg config, cb Callback) error {
 					log.Infof("smart telemetry sentQps=%.0f recvQps=%.0f retransmits=%d avgPayload=%dB errors=%d",
 						float64(tele.QueriesSent-prevTele.QueriesSent)/dt,
 						float64(tele.ResponsesRecv-prevTele.ResponsesRecv)/dt,
-						tele.Retransmits, tele.AvgPayload(), tele.QueryErrors)
+						tele.Retransmits, tele.WindowAvgPayload(prevTele),
+						tele.QueryErrors-prevTele.QueryErrors)
 					prevTele, prevTeleAt = tele, time.Now()
 				}
 				if ep.Unacked() > 10 && time.Since(lastProgress) > 20*time.Second {
@@ -192,6 +193,7 @@ type smartDiagState struct {
 	prevTele smarttransport.Telemetry
 	sentQps  float64
 	recvQps  float64
+	avgPay   int64
 }
 
 var (
@@ -225,11 +227,12 @@ func smartDiagSession(now time.Time) *diagSession {
 		st.bps = float64(down-st.lastDown) / dt
 		st.sentQps = float64(tele.QueriesSent-st.prevTele.QueriesSent) / dt
 		st.recvQps = float64(tele.ResponsesRecv-st.prevTele.ResponsesRecv) / dt
+		st.avgPay = tele.WindowAvgPayload(st.prevTele)
 		st.prevTele = tele
 		st.lastDown = down
 		st.lastAt = now
 	}
-	bps, sentQps, recvQps := st.bps, st.sentQps, st.recvQps
+	bps, sentQps, recvQps, avgPay := st.bps, st.sentQps, st.recvQps, st.avgPay
 	st.mu.Unlock()
 	return &diagSession{
 		Record:        strings.ToUpper(st.record),
@@ -242,7 +245,7 @@ func smartDiagSession(now time.Time) *diagSession {
 		QueriesSent:     uint64(tele.QueriesSent),
 		ResponsesRecv:   uint64(tele.ResponsesRecv),
 		Retransmits:     uint64(tele.Retransmits),
-		AvgPayloadBytes: uint64(tele.AvgPayload()),
+		AvgPayloadBytes: uint64(avgPay),
 		Pipes: []diagPipe{{
 			Name:    st.resolver,
 			Healthy: true,

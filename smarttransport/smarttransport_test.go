@@ -466,3 +466,74 @@ func TestMoreDataFlagAndNonce(t *testing.T) {
 		t.Fatalf("clean FEC group %d, want %d", s.fec.groupSize, DefaultGroupSize)
 	}
 }
+
+// Extended SACK: one lost gap frame must not leave every later
+// receiver-buffered frame unacked (device: ~285 server
+// retransmits/s of duplicates, useful payload ~310B/query).
+func TestExtSackPrunesBuffered(t *testing.T) {
+	key := make([]byte, 32)
+	codec, err := NewCodec(key, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	recv := NewReceiver()
+	snd := NewSender(codec, nil, 0, nil)
+	snd.maxPayload = 100
+	for i := 0; i < 50; i++ {
+		snd.Queue(1, PriorityNormal, make([]byte, 100))
+	}
+	var wires [][]byte
+	for {
+		w := snd.Next()
+		if w == nil {
+			break
+		}
+		wires = append(wires, w)
+	}
+	if len(wires) != 50 || snd.Unacked() != 50 {
+		t.Fatalf("wires=%d unacked=%d", len(wires), snd.Unacked())
+	}
+	// Receiver gets all but seq 0 (the gap).
+	peer, _ := NewCodec(key, false)
+	for _, w := range wires[1:] {
+		f, err := peer.Open(w)
+		if err != nil {
+			t.Fatal(err)
+		}
+		recv.Accept(f)
+	}
+	payload := recv.extSackPayload(48)
+	if payload[0] != 'S' {
+		t.Fatal("bad ext sack magic")
+	}
+	snd.OnExtSack(0, payload[5:])
+	if snd.Unacked() != 1 {
+		t.Fatalf("unacked=%d, want 1 (only the gap)", snd.Unacked())
+	}
+}
+
+func TestAIMDStep(t *testing.T) {
+	// Clean window: additive increase.
+	if got := aimdStep(500, 500, 0, 1000); got != 520 {
+		t.Fatalf("clean: %v", got)
+	}
+	// Ordinary carrier loss (~10%): still grows, no collapse.
+	if got := aimdStep(500, 450, 50, 1000); got != 520 {
+		t.Fatalf("10%% loss: %v", got)
+	}
+	// Rate-limit spike (device: ~27% timeouts): multiplicative cut.
+	if got := aimdStep(500, 365, 135, 1000); got != 375 {
+		t.Fatalf("spike: %v", got)
+	}
+	// Floor and ceiling.
+	if got := aimdStep(110, 0, 100, 1000); got != 100 {
+		t.Fatalf("floor: %v", got)
+	}
+	if got := aimdStep(995, 500, 0, 1000); got != 1000 {
+		t.Fatalf("ceiling: %v", got)
+	}
+	// Too few samples: unchanged (idle resolver keeps its rate).
+	if got := aimdStep(500, 3, 1, 1000); got != 500 {
+		t.Fatalf("small window: %v", got)
+	}
+}

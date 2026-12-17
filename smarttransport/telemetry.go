@@ -60,3 +60,16 @@ func (s *DNSServer) Telemetry() Telemetry {
 	s.mu.Unlock()
 	return t
 }
+
+// WindowAvgPayload is mean downstream payload per response since
+// prev (cumulative AvgPayload is diluted by idle ACK-only phase
+// and hid the real device payload for minutes).
+func (t Telemetry) WindowAvgPayload(prev Telemetry) int64 {
+	if d := t.ResponsesRecv - prev.ResponsesRecv; d > 0 {
+		return (t.RespBytes - prev.RespBytes) / d
+	}
+	if d := t.ServerResp - prev.ServerResp; d > 0 {
+		return (t.ServerBytes - prev.ServerBytes) / d
+	}
+	return 0
+}

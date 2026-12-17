@@ -1,6 +1,7 @@
 package smarttransport
 
 import (
+	"encoding/binary"
 	"sort"
 	"sync"
 	"time"
@@ -118,12 +119,13 @@ type Sender struct {
 	// resend queue can never starve new frames (the retransmit-flood
 	// collapse: unacked frames resent forever, ahead of everything,
 	// until the carrier throttled the whole session).
-	resendTurn  bool
-	lastStream  [3]uint8 // per-priority round-robin fairness
-	maxPayload  int      // coalesce queued small writes up to this (0 = off)
-	ackedWin    int      // frames ACK-pruned in current loss window
-	retransmits int64    // cumulative fast+RTO retransmits (telemetry)
-	lostWin     int      // fast/RTO retransmits in current loss window
+	resendTurn   bool
+	lastStream   [3]uint8 // per-priority round-robin fairness
+	maxPayload   int      // coalesce queued small writes up to this (0 = off)
+	ackedWin     int      // frames ACK-pruned in current loss window
+	retransmits  int64    // cumulative fast+RTO retransmits (telemetry)
+	lostWin      int      // fast/RTO retransmits in current loss window
+	extSackBytes int      // poll-payload SACK bitmap size (0 = default 48)
 }
 
 type unackedFrame struct {
@@ -418,7 +420,23 @@ func (s *Sender) QueueRetransmits(now time.Time) int {
 	defer s.mu.Unlock()
 	n := 0
 	rto := s.rtoLocked()
-	for seq, u := range s.unacked {
+	// Oldest first, capped per scan: with cumulative ACK stuck at
+	// one lost gap frame, EVERY later frame expires together and
+	// the old scan queued up to 256 duplicates of frames the
+	// receiver already buffered (device journal: ~285 server
+	// retransmits/s, responses full of duplicates, useful
+	// payload ~310B/query at 1000 qps). Extended SACK in poll
+	// payloads prunes buffered frames; this cap bounds the rest.
+	seqs := make([]uint32, 0, len(s.unacked))
+	for seq := range s.unacked {
+		seqs = append(seqs, seq)
+	}
+	sort.Slice(seqs, func(i, j int) bool { return seqs[i] < seqs[j] })
+	for _, seq := range seqs {
+		if n >= 32 {
+			break
+		}
+		u := s.unacked[seq]
 		// Never delete an unacked frame: delivery is globally
 		// in-order, so deleting the gap frame stalls every stream
 		// permanently. After many tries just resend slowly
@@ -574,6 +592,16 @@ func (s *Sender) PollFrame() []byte {
 	f := Frame{Type: TypePoll, Seq: 0x800000 | (s.pollSeq & 0x7FFFFF)}
 	if s.recv != nil {
 		f.Ack, f.Sack = s.recv.AckState()
+		// Extended SACK in the (otherwise empty) poll payload:
+		// header SACK covers only 8 seqs, so one lost downstream
+		// frame left hundreds of receiver-buffered frames
+		// unacked at the sender, which RTO-resent them all as
+		// duplicates. Bitmap covers the next ~384 seqs.
+		n := s.extSackBytes
+		if n == 0 {
+			n = 48
+		}
+		f.Payload = s.recv.extSackPayload(n)
 	}
 	if s.queuedLocked() {
 		f.Flags |= FlagMoreData
@@ -676,4 +704,47 @@ func (r *Receiver) AckState() (uint16, uint8) {
 		}
 	}
 	return uint16(ack), sack
+}
+
+// extSackPayload: 'S' + next(4B BE) + bitmap; bit i set means
+// seq next+i is buffered at the receiver (delivered once the gap
+// fills), so the sender must not retransmit it. Old peers ignore
+// poll payloads, so this is wire-compatible both ways.
+func (r *Receiver) extSackPayload(n int) []byte {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	out := make([]byte, 5+n)
+	out[0] = 'S'
+	binary.BigEndian.PutUint32(out[1:5], r.next)
+	for i := 0; i < n*8; i++ {
+		if _, ok := r.buffered[r.next+uint32(i)]; ok {
+			out[5+i/8] |= 1 << (uint(i) % 8)
+		}
+	}
+	return out
+}
+
+// OnExtSack prunes unacked frames the receiver already buffers.
+func (s *Sender) OnExtSack(next uint32, bitmap []byte) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	pruned := false
+	for seq := range s.unacked {
+		if seq < next {
+			delete(s.unacked, seq)
+			s.ackedWin++
+			pruned = true
+			continue
+		}
+		i := seq - next
+		if int(i/8) < len(bitmap) && bitmap[i/8]&(1<<(i%8)) != 0 {
+			delete(s.unacked, seq)
+			s.ackedWin++
+			pruned = true
+		}
+	}
+	if pruned {
+		s.lastAck = time.Now()
+		s.adaptFEClLocked()
+	}
 }

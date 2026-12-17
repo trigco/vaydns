@@ -785,6 +785,20 @@ func (r *Receiver) deliverLocked(f Frame) []Frame {
 	return out
 }
 
+// HasGap reports buffered frames beyond a missing seq. While a gap
+// exists the peer's unacked window fills with frames we already
+// hold; only an ext-SACK poll can prune them (header SACK covers
+// 8 seqs). Polls must therefore be forced during data flow, not
+// just when idle — otherwise window-full stalls the ACK clock,
+// exit data starves to ACK-only answers, then bursts when a poll
+// finally slips through (device v0.8.43: 500B burst / 95B starve
+// cycle, upstream retransmits at the 160/s RTO cap).
+func (r *Receiver) HasGap() bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return len(r.buffered) > 0
+}
+
 // AckState returns the cumulative ACK and SACK bitmap to piggyback.
 func (r *Receiver) AckState() (uint16, uint8) {
 	r.mu.Lock()

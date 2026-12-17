@@ -502,6 +502,9 @@ func TestExtSackPrunesBuffered(t *testing.T) {
 		}
 		recv.Accept(f)
 	}
+	if !recv.HasGap() {
+		t.Fatal("HasGap false with seq0 missing; forced ext-SACK poll would never fire")
+	}
 	payload := recv.extSackPayload(48)
 	if payload[0] != 'S' {
 		t.Fatal("bad ext sack magic")

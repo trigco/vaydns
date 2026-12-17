@@ -656,7 +656,8 @@ func (c *DNSClient) Run(ctx context.Context) {
 		}()
 	}
 	var lastPoll atomic.Int64
-	var emptyStreak atomic.Int64    // consecutive empty/ACK-only answers
+	var lastSackPoll atomic.Int64 // last forced ext-SACK poll (gap)
+	var emptyStreak atomic.Int64  // consecutive empty/ACK-only answers
 	var lastDownstream atomic.Int64 // last response carrying data frames
 	var wg sync.WaitGroup
 	for w := 0; w < workers; w++ {
@@ -693,7 +694,24 @@ func (c *DNSClient) Run(ctx context.Context) {
 					return
 				default:
 				}
-				frame := c.ep.NextOutbound()
+				// Gap-forced ext-SACK poll: during download the
+				// client always has upstream ACK data queued, so
+				// idle polls never fire and the server's unacked
+				// window fills with frames we already buffer —
+				// downstream then starves to ACK-only until a
+				// poll slips through (500B/95B cycle on device).
+				// 15ms cadence costs ~3% of the qps budget.
+				var frame []byte
+				if c.ep.NeedsSackPoll() {
+					now := time.Now().UnixNano()
+					last := lastSackPoll.Load()
+					if now-last > int64(15*time.Millisecond) && lastSackPoll.CompareAndSwap(last, now) {
+						frame = c.ep.TryPollFrame()
+					}
+				}
+				if frame == nil {
+					frame = c.ep.NextOutbound()
+				}
 				if frame == nil {
 					idle := time.Since(time.Unix(0, lastActivity.Load()))
 					if c.ep.Unacked() == 0 && idle > 3*time.Second {
@@ -851,10 +869,11 @@ type DNSServer struct {
 }
 
 type serverSession struct {
-	ep       *Endpoint
-	key      []byte
-	version  int
-	lastSeen time.Time
+	ep           *Endpoint
+	key          []byte
+	version      int
+	lastSeen     time.Time
+	lastSackPoll atomic.Int64 // last gap-forced ext-SACK answer
 }
 
 func NewDNSServer(domain string, serverPriv []byte, upstream string) (*DNSServer, error) {
@@ -956,6 +975,30 @@ func (s *DNSServer) HandleQuery(wire []byte) []byte {
 			}
 			downstream = append(downstream, next)
 			budget -= len(next) + 2
+		}
+		// Gap-forced ext-SACK: if our receiver holds buffered
+		// upstream frames behind a gap, the client's unacked
+		// window is filling with duplicates-to-be; its TCP ACKs
+		// then stop, exit window closes, downstream starves.
+		// Data answers carry only header SACK (8 seqs), so force
+		// a poll frame into an answer every 15ms while the gap
+		// lasts — appended if it fits, else it replaces this
+		// answer's tail (frames requeue in order).
+		if ep.NeedsSackPoll() {
+			now := time.Now().UnixNano()
+			last := sess.lastSackPoll.Load()
+			if now-last > int64(15*time.Millisecond) && sess.lastSackPoll.CompareAndSwap(last, now) {
+				poll := ep.PollFrame()
+				for len(downstream) > 0 && budget < len(poll)+2 {
+					ep.RequeueFront(downstream[len(downstream)-1])
+					budget += len(downstream[len(downstream)-1]) + 2
+					downstream = downstream[:len(downstream)-1]
+				}
+				if budget >= len(poll)+2 {
+					downstream = append(downstream, poll)
+					budget -= len(poll) + 2
+				}
+			}
 		}
 		if len(downstream) == 0 {
 			// ACK-only frame: without it the client's upstream

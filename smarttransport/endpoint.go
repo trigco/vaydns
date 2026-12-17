@@ -238,6 +238,10 @@ func (e *Endpoint) PollFrame() []byte { return e.sender.PollFrame() }
 // TryPollFrame is PollFrame within the pacing budget (client pump).
 func (e *Endpoint) TryPollFrame() []byte { return e.sender.TryPollFrame() }
 
+// NeedsSackPoll: receiver gap exists, peer needs our ext-SACK bitmap
+// now or its in-flight window fills with already-buffered frames.
+func (e *Endpoint) NeedsSackPoll() bool { return e.recv.HasGap() }
+
 // MoreData reports the server recently signalled queued downstream.
 func (e *Endpoint) MoreData() bool {
 	return time.Now().UnixNano() < e.moreDataUntil.Load()

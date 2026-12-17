@@ -320,3 +320,42 @@ func TestQueueCoalescesSmallWrites(t *testing.T) {
 		t.Fatalf("queued %d frames, want 2", n)
 	}
 }
+
+// AQM: downstream Write must block near the byte cap instead of
+// queueing unboundedly (512 frames ~450KB = bufferbloat), and a
+// late frame for a closed stream must not create a phantom stream.
+func TestAQMQueueCapAndPhantomDrop(t *testing.T) {
+	key := make([]byte, 32)
+	ep, err := NewEndpoint(key, true, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ep.SetChunk(886)
+	st := newStream(ep, 7)
+	ep.streams[7] = st
+	done := make(chan struct{})
+	go func() {
+		st.Write(make([]byte, 512*1024))
+		close(done)
+	}()
+	time.Sleep(300 * time.Millisecond)
+	if qb := ep.sender.QueuedBytes(); qb > 160*1024 {
+		t.Fatalf("queued bytes %d exceeds AQM cap (bufferbloat)", qb)
+	}
+	select {
+	case <-done:
+		t.Fatal("write completed despite full queue; no backpressure")
+	default:
+	}
+	ep.Close() // unblocks writer
+	<-done
+
+	cep, err := NewEndpoint(key, false, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cep.deliver(Frame{Type: TypeData, StreamID: 9, Payload: []byte("late")})
+	if len(cep.streams) != 0 {
+		t.Fatal("phantom stream created from late frame")
+	}
+}

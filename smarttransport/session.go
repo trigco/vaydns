@@ -110,6 +110,7 @@ type Sender struct {
 	unacked map[uint32]unackedFrame
 	resendQ [][]byte
 	srtt    time.Duration // measured ACK round-trip (first tries only)
+	lastAck time.Time     // last ACK that pruned unacked state (watchdog progress)
 	slots   int           // priority scheduler slot counter (per sender)
 	fecAt   time.Time     // last data frame added to FEC group
 	// resendTurn alternates retransmits with fresh data so a large
@@ -276,6 +277,7 @@ func (s *Sender) OnAck(ack uint16, sack uint8) {
 		// sentinel or real 0xFFFF; only prune if a seq wraps there
 	}
 	now := time.Now()
+	pruned := false
 	for seq, u := range s.unacked {
 		_ = u
 		// cumulative: seq <= ack in low-16 space, within window
@@ -290,14 +292,19 @@ func (s *Sender) OnAck(ack uint16, sack uint8) {
 				}
 			}
 			delete(s.unacked, seq)
+			pruned = true
 			continue
 		}
 		// SACK bit i-1 => seq == ack+1+i received
 		for i := uint32(1); i <= 8; i++ {
 			if sack&(1<<(i-1)) != 0 && uint16(seq) == ack+uint16(1+i) {
 				delete(s.unacked, seq)
+				pruned = true
 			}
 		}
+	}
+	if pruned {
+		s.lastAck = now
 	}
 	// Fast retransmit: SACK proves later frames arrived while the
 	// gap frame (ack+1) is missing. Delivery is globally in-order,
@@ -359,6 +366,37 @@ func (s *Sender) Unacked() int {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return len(s.unacked)
+}
+
+// QueuedBytes is payload bytes waiting to transmit (AQM input).
+func (s *Sender) QueuedBytes() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	n := 0
+	for _, q := range s.queues {
+		for _, item := range q {
+			n += len(item.payload)
+		}
+	}
+	for _, f := range s.pending {
+		n += len(f)
+	}
+	for _, f := range s.resendQ {
+		n += len(f)
+	}
+	return n
+}
+
+func (s *Sender) SRTT() time.Duration {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.srtt
+}
+
+func (s *Sender) LastAck() time.Time {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.lastAck
 }
 
 func (s *Sender) Queued() int {

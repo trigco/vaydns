@@ -113,7 +113,14 @@ func runSmart(ctx context.Context, cfg config, cb Callback) error {
 					lastDown = down
 					lastProgress = time.Now()
 				}
-				if ep.Unacked() > 10 && time.Since(lastProgress) > 15*time.Second {
+				// ACK progress counts: upload-heavy sessions have
+				// little downstream payload but are healthy; the
+				// old downstream-only check reconnected (dropped)
+				// them mid-transfer.
+				if ackAt := ep.LastAckProgress(); ackAt.After(lastProgress) {
+					lastProgress = ackAt
+				}
+				if ep.Unacked() > 10 && time.Since(lastProgress) > 20*time.Second {
 					break
 				}
 			}

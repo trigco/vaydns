@@ -522,7 +522,18 @@ func (c *DNSClient) Run(ctx context.Context) {
 						continue
 					}
 				}
-				resp, err := c.queryOn(conn, frame, 1000*time.Millisecond) // lost query must not park a worker 2.5s; retransmit/poll recovers
+				// Timeout from measured RTT: fixed 1s timed out
+				// healthy queries at loaded RTT ~1000ms, feeding
+				// adaptive-pacing backoff + duplicate retransmits
+				// (collapse/drop under load).
+				qTimeout := 3 * c.ep.SRTT()
+				if qTimeout < 1000*time.Millisecond {
+					qTimeout = 1000 * time.Millisecond
+				}
+				if qTimeout > 2500*time.Millisecond {
+					qTimeout = 2500 * time.Millisecond
+				}
+				resp, err := c.queryOn(conn, frame, qTimeout)
 				if err != nil {
 					qErr.Add(1)
 					time.Sleep(50 * time.Millisecond)
@@ -628,7 +639,7 @@ func (s *DNSServer) HandleQuery(wire []byte) []byte {
 			// data queues, so latency does not increase.
 			hold := 30 * time.Millisecond
 			if _, _, active := ep.Stats(); active > 0 {
-				hold = 120 * time.Millisecond
+				hold = 60 * time.Millisecond
 			}
 			deadline := time.Now().Add(hold)
 			for ep.Queued() == 0 && time.Now().Before(deadline) {

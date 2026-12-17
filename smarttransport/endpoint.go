@@ -19,9 +19,11 @@ type Endpoint struct {
 	sender *Sender
 	recv   *Receiver
 
-	mu      sync.Mutex
-	streams map[uint8]*Stream
-	nextID  uint8
+	mu         sync.Mutex
+	streams    map[uint8]*Stream
+	nextID     uint8
+	serverSide bool
+	closedIDs  map[uint8]time.Time // stream-ID reuse quarantine
 	// OnNewStream (server side) is called for a stream opened by peer.
 	OnNewStream        func(*Stream)
 	closed             bool
@@ -46,9 +48,10 @@ func NewEndpoint(key []byte, serverSide bool, qps float64) (*Endpoint, error) {
 		pacer = NewPacer(qps)
 	}
 	return &Endpoint{
-		codec: codec, recv: recv,
+		codec: codec, recv: recv, serverSide: serverSide,
 		sender:  NewSender(codec, pacer, fecGroup, recv),
 		streams: map[uint8]*Stream{}, nextID: 1, chunk: 100,
+		closedIDs: map[uint8]time.Time{},
 	}, nil
 }
 
@@ -89,6 +92,15 @@ func (e *Endpoint) deliver(d Frame) {
 	e.mu.Lock()
 	st, ok := e.streams[d.StreamID]
 	if !ok {
+		// Late frame for a closed stream must not create a phantom:
+		// client-side unknown IDs are always late data/FIN (streams
+		// are opened locally); server-side only a SOCKS CONNECT
+		// request opens a stream. Phantom streams ate IDs and a
+		// reused ID then received the old stream's FIN = drop.
+		if !e.serverSide || len(d.Payload) < 4 || d.Payload[0] != 5 || d.Payload[1] != 1 {
+			e.mu.Unlock()
+			return
+		}
 		st = newStream(e, d.StreamID)
 		e.streams[d.StreamID] = st
 		cb := e.OnNewStream
@@ -111,6 +123,9 @@ func (e *Endpoint) OpenStream() (*Stream, error) {
 		e.nextID++
 		if e.nextID == 0 {
 			e.nextID = 1
+		}
+		if t, closed := e.closedIDs[id]; closed && time.Since(t) < 10*time.Second {
+			continue // ID quarantine: late frames of prior stream
 		}
 		if _, used := e.streams[id]; !used {
 			st := newStream(e, id)
@@ -154,8 +169,15 @@ func (e *Endpoint) Close() {
 func (e *Endpoint) removeStream(id uint8) {
 	e.mu.Lock()
 	delete(e.streams, id)
+	e.closedIDs[id] = time.Now()
 	e.mu.Unlock()
 }
+
+// SRTT / LastAckProgress expose sender health for pump timeout and
+// the session watchdog (upload-heavy sessions make ACK progress
+// with almost no downstream payload; that is not a stall).
+func (e *Endpoint) SRTT() time.Duration        { return e.sender.SRTT() }
+func (e *Endpoint) LastAckProgress() time.Time { return e.sender.LastAck() }
 
 // NextOutbound returns the next sealed frame (data/parity/retransmit),
 // queueing RTO retransmits first. Nil when pacing/idle.
@@ -237,34 +259,41 @@ func (s *Stream) WriteChunked(p []byte, chunk int) (int, error) {
 	}
 	total := len(p)
 	atomic.AddInt64(&s.ep.bytesUp, int64(total))
-	// Backpressure: cap queued frames so a fast exit cannot balloon
-	// memory / bufferbloat latency ahead of the qps budget. 512
-	// frames is already ~0.5s of carrier budget; 2048 queued
-	// upstream frames meant seconds of latency for everything new.
-	for s.ep.sender.Queued() > 512 && !s.ep.closed {
-		time.Sleep(5 * time.Millisecond)
-	}
-	// Priority heuristic: a stream's first bytes (request, poster,
-	// thumbnail) go high; bulk transfers demote themselves. An
-	// explicitly-set priority (DNS lookups) always wins.
-	s.mu.Lock()
-	s.written += int64(total)
-	w := s.written
-	s.mu.Unlock()
-	if !s.prioSet {
-		switch {
-		case w <= 32*1024:
-			s.prio = PriorityHigh
-		case w > 1024*1024:
-			s.prio = PriorityBulk
-		default:
-			s.prio = PriorityNormal
-		}
+	// AQM backpressure by queued BYTES, checked per chunk: the old
+	// 512-frame cap let ~450KB of downstream queue ahead of the
+	// carrier budget = ~1.8s bufferbloat (device loaded latency
+	// 1000ms at 2Mbps). Cap near the bandwidth-delay product:
+	// downstream ~128KB, upstream ~48KB. Blocking here closes the
+	// exit TCP window / pauses tun2socks instead of queueing.
+	capBytes := 48 * 1024
+	if chunk > 200 {
+		capBytes = 128 * 1024
 	}
 	for len(p) > 0 {
+		for s.ep.sender.QueuedBytes() > capBytes && !s.ep.closed {
+			time.Sleep(2 * time.Millisecond)
+		}
+		// Priority heuristic per chunk: first bytes (request,
+		// poster) high, bulk demotes mid-write. Explicit priority
+		// (DNS) always wins. Thresholds tightened: 32KB-high let
+		// every speedtest flow claim high priority.
+		s.mu.Lock()
 		n := chunk
 		if n > len(p) {
 			n = len(p)
+		}
+		s.written += int64(n)
+		w := s.written
+		s.mu.Unlock()
+		if !s.prioSet {
+			switch {
+			case w <= 8*1024:
+				s.prio = PriorityHigh
+			case w > 256*1024:
+				s.prio = PriorityBulk
+			default:
+				s.prio = PriorityNormal
+			}
 		}
 		s.ep.sender.Queue(s.ID, s.prio, p[:n])
 		p = p[n:]

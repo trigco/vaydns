@@ -412,8 +412,9 @@ func (c *DNSClient) Run(ctx context.Context) {
 	// In-flight queries = workers; throughput ceiling is
 	// workers/RTT. Legacy uses 100 UDP workers; 32 at 300ms RTT
 	// capped Smart at ~100 qps (~35-70KB/s observed) regardless
-	// of the 1000 qps pacer. 128 workers, pacer still caps total.
-	workers := 128
+	// of the 1000 qps pacer. 192 workers (128 at 288ms device RTT
+	// still capped at ~444 qps), pacer still caps total qps.
+	workers := 192
 	if c.roundTrip != nil && !c.rtConcurrent {
 		workers = 1 // in-memory test transport is not concurrent
 	}
@@ -494,10 +495,20 @@ func (c *DNSClient) Run(ctx context.Context) {
 					// (device: 35KB/s CAA, speedtest 86-140Kbps).
 					// Poll fast while downstream data is flowing;
 					// the pacer remains the total-qps cap.
+					// Tiered poll rate: full speed only while data
+					// is actually flowing. Empty/ACK-only answers
+					// (server long-poll already waited) mean the
+					// exit has nothing or a lost frame is being
+					// retransmitted — polling at 1000qps then just
+					// burns carrier budget (harness: 292 of 770
+					// queries empty, 340B/query).
 					interval := int64(50 * time.Millisecond)
-					if c.ep.Unacked() > 0 || c.ep.Queued() > 0 ||
-						time.Since(time.Unix(0, lastDownstream.Load())) < 3*time.Second {
+					sinceData := time.Since(time.Unix(0, lastDownstream.Load()))
+					switch {
+					case c.ep.Unacked() > 0 || c.ep.Queued() > 0 || sinceData < 300*time.Millisecond:
 						interval = int64(1 * time.Millisecond)
+					case sinceData < 2*time.Second:
+						interval = int64(10 * time.Millisecond)
 					}
 					now := time.Now().UnixNano()
 					last := lastPoll.Load()
@@ -511,7 +522,7 @@ func (c *DNSClient) Run(ctx context.Context) {
 						continue
 					}
 				}
-				resp, err := c.queryOn(conn, frame, 2500*time.Millisecond)
+				resp, err := c.queryOn(conn, frame, 1000*time.Millisecond) // lost query must not park a worker 2.5s; retransmit/poll recovers
 				if err != nil {
 					qErr.Add(1)
 					time.Sleep(50 * time.Millisecond)
@@ -528,12 +539,13 @@ func (c *DNSClient) Run(ctx context.Context) {
 				for _, f := range frames {
 					c.ep.HandleWire(f)
 				}
-				if len(frames) == 0 && c.ep.Queued() == 0 {
-					// Empty downstream: brief pause so 32 workers
-					// do not burn the whole qps budget on polls
-					// while the server has nothing to send. Data
-					// frames bypass this (Queued()>0 / NextOutbound).
-					time.Sleep(10 * time.Millisecond)
+				if len(resp) <= 64 && c.ep.Queued() == 0 {
+					// Empty/ACK-only downstream (len(frames)==1
+					// for the ACK frame, so the old frames==0
+					// check never fired): pause this worker so
+					// polls do not burn the whole qps budget
+					// while the server has nothing to send.
+					time.Sleep(20 * time.Millisecond)
 				}
 			}
 		}(w)
@@ -609,7 +621,16 @@ func (s *DNSServer) HandleQuery(wire []byte) []byte {
 		// servers hold the response; 30ms is well inside resolver
 		// timeouts and adds no latency when data is ready.
 		if ep.Queued() == 0 {
-			deadline := time.Now().Add(30 * time.Millisecond)
+			// Hold longer when streams are active: an empty ACK
+			// answer wastes a whole query from the carrier budget
+			// (harness bytes/query was ~340 of ~886 possible).
+			// dnstt/Slipstream-style long-poll: return the moment
+			// data queues, so latency does not increase.
+			hold := 30 * time.Millisecond
+			if _, _, active := ep.Stats(); active > 0 {
+				hold = 120 * time.Millisecond
+			}
+			deadline := time.Now().Add(hold)
 			for ep.Queued() == 0 && time.Now().Before(deadline) {
 				time.Sleep(2 * time.Millisecond)
 			}
@@ -747,7 +768,7 @@ func (s *DNSServer) ServeUDP(ctx context.Context, addr string) error {
 	}
 	go func() { <-ctx.Done(); pc.Close() }()
 	buf := make([]byte, 4096)
-	sem := make(chan struct{}, 256)
+	sem := make(chan struct{}, 512) // long-poll holds queries; 192 workers/session
 	for {
 		n, peer, err := pc.ReadFrom(buf)
 		if err != nil {
@@ -799,7 +820,11 @@ func (s *DNSServer) serveStream(st *Stream) {
 	}
 	defer exit.Close()
 	go func() {
-		buf := make([]byte, 900)
+		// Read big: a 900B read chunked at 886B made a 14B tail
+		// frame per read, wasting a whole query/response on it
+		// (harness: 292 tiny frames, 340B/query). 32KB reads
+		// chunk into full frames except the final tail.
+		buf := make([]byte, 32*1024)
 		for {
 			m, err := exit.Read(buf)
 			if m > 0 {

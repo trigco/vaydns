@@ -17,7 +17,7 @@ import (
 //	[4:6]  padded length of each member
 //	[6:6+2*count] original length of each member
 //	rest   XOR of members zero-padded to the padded length
-const DefaultGroupSize = 8
+const DefaultGroupSize = 12
 
 type fecEncoder struct {
 	groupSize int

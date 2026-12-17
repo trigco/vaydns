@@ -493,7 +493,7 @@ func TestE2ELossyRTTThroughput(t *testing.T) {
 	}
 	kbps := float64(len(got)) / elapsed.Seconds() / 1024
 	t.Logf("256KB download: %v, %.0f KB/s, %d queries", elapsed, kbps, count)
-	if kbps < 100 {
-		t.Fatalf("throughput %.0f KB/s below 100 KB/s floor (poll/worker ceiling regression)", kbps)
+	if kbps < 250 {
+		t.Fatalf("throughput %.0f KB/s below 250 KB/s floor (poll/worker ceiling regression)", kbps)
 	}
 }

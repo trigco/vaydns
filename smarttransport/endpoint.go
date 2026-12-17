@@ -126,6 +126,9 @@ func (e *Endpoint) OpenStream() (*Stream, error) {
 func (e *Endpoint) SetChunk(n int) {
 	if n >= 64 {
 		e.chunk = n
+		e.sender.mu.Lock()
+		e.sender.maxPayload = n
+		e.sender.mu.Unlock()
 	}
 }
 

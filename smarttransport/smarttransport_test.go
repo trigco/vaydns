@@ -299,3 +299,24 @@ func TestParityTrackedForRetransmit(t *testing.T) {
 		t.Fatalf("parity retransmit queued %d want 1", n)
 	}
 }
+
+// Small queued writes of one stream coalesce into one frame (the
+// 14B tail frame per 900B exit read wasted a whole response each).
+func TestQueueCoalescesSmallWrites(t *testing.T) {
+	key := make([]byte, 32)
+	ep, err := NewEndpoint(key, true, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ep.SetChunk(886)
+	for i := 0; i < 10; i++ {
+		ep.sender.Queue(1, PriorityNormal, make([]byte, 14))
+	}
+	if n := ep.Queued(); n != 1 {
+		t.Fatalf("queued %d frames, want 1 coalesced", n)
+	}
+	ep.sender.Queue(2, PriorityNormal, make([]byte, 14)) // other stream: no merge
+	if n := ep.Queued(); n != 2 {
+		t.Fatalf("queued %d frames, want 2", n)
+	}
+}

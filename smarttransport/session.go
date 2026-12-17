@@ -118,6 +118,7 @@ type Sender struct {
 	// until the carrier throttled the whole session).
 	resendTurn bool
 	lastStream [3]uint8 // per-priority round-robin fairness
+	maxPayload int      // coalesce queued small writes up to this (0 = off)
 }
 
 type unackedFrame struct {
@@ -158,6 +159,20 @@ func NewSender(codec *Codec, pacer *Pacer, fecGroup int, recv *Receiver) *Sender
 func (s *Sender) Queue(stream uint8, prio Priority, payload []byte) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	// Coalesce into the last queued frame of the same stream when
+	// it still fits: small TCP reads otherwise waste a whole
+	// query/response each (the 14B-tail-frame bug). No latency is
+	// added — only already-queued bytes merge.
+	if s.maxPayload > 0 && len(payload) > 0 {
+		q := s.queues[prio]
+		if len(q) > 0 {
+			last := &q[len(q)-1]
+			if last.stream == stream && !last.fin && len(last.payload)+len(payload) <= s.maxPayload {
+				last.payload = append(last.payload, payload...)
+				return
+			}
+		}
+	}
 	cp := append([]byte(nil), payload...)
 	s.queues[prio] = append(s.queues[prio], queued{stream: stream, priority: prio, payload: cp})
 }
@@ -290,7 +305,7 @@ func (s *Sender) OnAck(ack uint16, sack uint8) {
 	// it now instead (rate-limited per frame).
 	if sack != 0 {
 		for seq, u := range s.unacked {
-			if uint16(seq) == ack+1 && now.Sub(u.sentAt) > 300*time.Millisecond && len(s.resendQ) < 256 {
+			if uint16(seq) == ack+1 && now.Sub(u.sentAt) > 120*time.Millisecond && len(s.resendQ) < 256 {
 				s.resendQ = append(s.resendQ, u.wire)
 				u.sentAt = now
 				u.tries++

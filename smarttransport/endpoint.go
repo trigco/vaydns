@@ -163,6 +163,9 @@ func (e *Endpoint) NextOutbound() []byte {
 // PollFrame is an ACK-only query; send only when downstream expected.
 func (e *Endpoint) PollFrame() []byte { return e.sender.PollFrame() }
 
+// TryPollFrame is PollFrame within the pacing budget (client pump).
+func (e *Endpoint) TryPollFrame() []byte { return e.sender.TryPollFrame() }
+
 func (e *Endpoint) Queued() int  { return e.sender.Queued() }
 func (e *Endpoint) Unacked() int { return e.sender.Unacked() }
 
@@ -177,6 +180,7 @@ type Stream struct {
 	fin     bool
 	closed  bool
 	prio    Priority
+	prioSet bool // explicit priority (DNS) — heuristic must not override
 	written int64
 }
 
@@ -186,7 +190,7 @@ func newStream(ep *Endpoint, id uint8) *Stream {
 	return s
 }
 
-func (s *Stream) SetPriority(p Priority) { s.prio = p }
+func (s *Stream) SetPriority(p Priority) { s.prio = p; s.prioSet = true }
 
 func (s *Stream) inbound(p []byte, fin bool) {
 	s.mu.Lock()
@@ -223,23 +227,28 @@ func (s *Stream) WriteChunked(p []byte, chunk int) (int, error) {
 	total := len(p)
 	atomic.AddInt64(&s.ep.bytesUp, int64(total))
 	// Backpressure: cap queued frames so a fast exit cannot balloon
-	// memory / bufferbloat latency ahead of the qps budget.
-	for s.ep.sender.Queued() > 2048 && !s.ep.closed {
+	// memory / bufferbloat latency ahead of the qps budget. 512
+	// frames is already ~0.5s of carrier budget; 2048 queued
+	// upstream frames meant seconds of latency for everything new.
+	for s.ep.sender.Queued() > 512 && !s.ep.closed {
 		time.Sleep(5 * time.Millisecond)
 	}
 	// Priority heuristic: a stream's first bytes (request, poster,
-	// thumbnail) go high; bulk transfers demote themselves.
+	// thumbnail) go high; bulk transfers demote themselves. An
+	// explicitly-set priority (DNS lookups) always wins.
 	s.mu.Lock()
 	s.written += int64(total)
 	w := s.written
 	s.mu.Unlock()
-	switch {
-	case w <= 32*1024:
-		s.prio = PriorityHigh
-	case w > 1024*1024:
-		s.prio = PriorityBulk
-	default:
-		s.prio = PriorityNormal
+	if !s.prioSet {
+		switch {
+		case w <= 32*1024:
+			s.prio = PriorityHigh
+		case w > 1024*1024:
+			s.prio = PriorityBulk
+		default:
+			s.prio = PriorityNormal
+		}
 	}
 	for len(p) > 0 {
 		n := chunk

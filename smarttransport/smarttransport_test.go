@@ -209,3 +209,40 @@ func TestFECTailFlush(t *testing.T) {
 		t.Fatal("tail parity expected after idle gap")
 	}
 }
+
+// Regression: unacked frames must not retransmit forever (flood
+// collapse), and retransmits must not starve fresh data.
+func TestRetransmitCapAndInterleave(t *testing.T) {
+	key := make([]byte, 32)
+	codec, _ := NewCodec(key, false)
+	s := NewSender(codec, nil, 0, NewReceiver())
+	s.Queue(1, PriorityNormal, []byte("old"))
+	if s.Next() == nil {
+		t.Fatal("first frame expected")
+	}
+	now := time.Now()
+	for i := 0; i < 15; i++ {
+		now = now.Add(10 * time.Second)
+		s.QueueRetransmits(now)
+		for s.Next() != nil {
+		}
+	}
+	if s.Unacked() != 0 {
+		t.Fatalf("unacked must expire, still %d", s.Unacked())
+	}
+	// Interleave: resend queue non-empty + fresh queued -> fresh
+	// must emerge within 2 Next() calls.
+	s.Queue(1, PriorityNormal, []byte("a"))
+	s.Next()
+	s.QueueRetransmits(time.Now().Add(10 * time.Second))
+	s.Queue(2, PriorityNormal, []byte("fresh"))
+	got := 0
+	for i := 0; i < 2; i++ {
+		if s.Next() != nil {
+			got++
+		}
+	}
+	if got != 2 || s.Queued() != 0 {
+		t.Fatalf("interleave failed got=%d queued=%d", got, s.Queued())
+	}
+}

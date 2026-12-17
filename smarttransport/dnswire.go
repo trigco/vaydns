@@ -442,23 +442,26 @@ func (c *DNSClient) Run(ctx context.Context) {
 							continue
 						}
 					}
-					// Poll gate: polls bypass the data pacer, so
-					// 32 workers polling freely flood the resolver
-					// (~100+ qps of empties) and invite throttling
-					// that then eats real data queries. Cap polls
-					// globally: 5ms apart while data is in flight,
-					// 50ms when merely expecting downstream.
+					// Poll gate + shared pacing budget: polls used
+					// to bypass the pacer (200/s on top of data),
+					// pushing total qps past the carrier cap and
+					// getting the session throttled. Polls now draw
+					// from the same budget as data.
 					interval := int64(50 * time.Millisecond)
 					if c.ep.Unacked() > 0 || c.ep.Queued() > 0 {
-						interval = int64(5 * time.Millisecond)
+						interval = int64(2 * time.Millisecond)
 					}
 					now := time.Now().UnixNano()
 					last := lastPoll.Load()
 					if now-last < interval || !lastPoll.CompareAndSwap(last, now) {
-						time.Sleep(5 * time.Millisecond)
+						time.Sleep(2 * time.Millisecond)
 						continue
 					}
-					frame = c.ep.PollFrame()
+					frame = c.ep.TryPollFrame()
+					if frame == nil {
+						time.Sleep(2 * time.Millisecond)
+						continue
+					}
 				}
 				resp, err := c.queryOn(conn, frame, 2500*time.Millisecond)
 				if err != nil {
@@ -545,12 +548,19 @@ func (s *DNSServer) HandleQuery(wire []byte) []byte {
 		}
 		ep := sess.ep
 		ep.HandleWire(frame)
-		// Drain downstream frames fitting the response budget. A
-		// frame that does not fit the REMAINING budget must go back
-		// to the head of the queue: packFrames would silently drop
-		// it and it would only return after an RTO retransmit,
-		// stalling bulk downstream on every response.
-		budget := downstreamBudget(q.Type)
+		// Drain downstream frames fitting the EFFECTIVE response
+		// budget (resolver EDNS cap + question length). Draining
+		// against the larger record budget and then packFrames-ing
+		// into the effective one silently dropped the tail frames
+		// of every response; with global in-order delivery that
+		// stalled every stream until RTO retransmit.
+		budget := effectiveBudget(&msg, q)
+		// Keep future downstream chunks inside what this resolver
+		// actually passes (hello names are shorter than data names,
+		// so handshake-time sizing can overshoot).
+		if c := downstreamChunkFor(budget); c < ep.chunk {
+			ep.SetChunk(c)
+		}
 		for budget > 64 {
 			next := ep.NextOutbound()
 			if next == nil {
@@ -562,6 +572,14 @@ func (s *DNSServer) HandleQuery(wire []byte) []byte {
 			}
 			downstream = append(downstream, next)
 			budget -= len(next) + 2
+		}
+		if len(downstream) == 0 {
+			// ACK-only frame: without it the client's upstream
+			// frames are only ACKed when downstream data happens
+			// to flow, so unacked state grew forever and its
+			// retransmits flooded the query budget, starving new
+			// data — Connected, some KB/s, nothing loads.
+			downstream = append(downstream, ep.PollFrame())
 		}
 	}
 	return s.respond(&msg, q, packFrames(downstream, effectiveBudget(&msg, q)))
@@ -691,7 +709,7 @@ func (s *DNSServer) serveStream(st *Stream) {
 	log.Printf("smarttransport: stream open (%d active)", active)
 	defer atomic.AddInt64(&s.activeStreams, -1)
 	head := make([]byte, 512)
-	n, err := st.Read(head)
+	n, err := readStreamTimeout(st, head, 20*time.Second)
 	if err != nil {
 		st.Close()
 		return

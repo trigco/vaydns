@@ -55,8 +55,11 @@ func runSmart(ctx context.Context, cfg config, cb Callback) error {
 			fmt.Sprintf("Connecting smart transport (%s via %s)…",
 				strings.ToUpper(record), resolver.label),
 			record)
+		// 1000 qps total (data+poll+retransmit share the budget):
+		// the carrier cap measured on legacy; exceeding it gets
+		// the session throttled into uselessness.
 		client, err := smarttransport.NewDNSClientRecord(
-			smartDomain(cfg.domain), resolver.addr, pub, 1200, record)
+			smartDomain(cfg.domain), resolver.addr, pub, 1000, record)
 		if err != nil {
 			lastErr = err
 			continue

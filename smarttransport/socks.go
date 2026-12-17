@@ -67,8 +67,11 @@ func handleSocksConn(conn net.Conn, ep *Endpoint) {
 	defer st.Close()
 	st.WriteChunked(req, 100)
 	// First downstream payload = SOCKS reply (may merge with data).
+	// Timed: an unbounded Read leaked streams forever when the
+	// server never replied, and tun2socks retries piled up behind
+	// them (50+ active streams on a dead session).
 	buf := make([]byte, 4096)
-	n, err := st.Read(buf)
+	n, err := readStreamTimeout(st, buf, 20*time.Second)
 	if err != nil || n < 2 {
 		return
 	}
@@ -238,6 +241,7 @@ func handleUDPPacket(udp *net.UDPConn, clientAddr *net.UDPAddr, pkt []byte, ep *
 		return
 	}
 	defer st.Close()
+	st.SetPriority(PriorityHigh) // DNS must not queue behind bulk
 	connect := append([]byte{5, 1, 0}, req...)
 	st.WriteChunked(connect, 100)
 	// SOCKS reply first (may merge with the DNS response).

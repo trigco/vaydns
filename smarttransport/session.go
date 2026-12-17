@@ -78,6 +78,12 @@ type Sender struct {
 	srtt    time.Duration // measured ACK round-trip (first tries only)
 	slots   int           // priority scheduler slot counter (per sender)
 	fecAt   time.Time     // last data frame added to FEC group
+	// resendTurn alternates retransmits with fresh data so a large
+	// resend queue can never starve new frames (the retransmit-flood
+	// collapse: unacked frames resent forever, ahead of everything,
+	// until the carrier throttled the whole session).
+	resendTurn bool
+	lastStream [3]uint8 // per-priority round-robin fairness
 }
 
 type unackedFrame struct {
@@ -128,14 +134,25 @@ func (s *Sender) Queue(stream uint8, prio Priority, payload []byte) {
 func (s *Sender) Next() []byte {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if len(s.resendQ) > 0 {
+	// Retransmits alternate with fresh data (see resendTurn): a
+	// resend queue built up over a lossy minute must not monopolise
+	// the query budget while new stream data waits behind it.
+	hasFresh := len(s.pending) > 0
+	for _, q := range s.queues {
+		if len(q) > 0 {
+			hasFresh = true
+		}
+	}
+	if len(s.resendQ) > 0 && (s.resendTurn || !hasFresh) {
 		if s.pacer != nil && !s.pacer.Allow() {
 			return nil
 		}
+		s.resendTurn = false
 		out := s.resendQ[0]
 		s.resendQ = s.resendQ[1:]
 		return out
 	}
+	s.resendTurn = true
 	if len(s.pending) > 0 {
 		if s.pacer != nil && !s.pacer.Allow() {
 			return nil
@@ -224,6 +241,20 @@ func (s *Sender) OnAck(ack uint16, sack uint8) {
 			}
 		}
 	}
+	// Fast retransmit: SACK proves later frames arrived while the
+	// gap frame (ack+1) is missing. Delivery is globally in-order,
+	// so that one lost frame stalls EVERY stream until RTO; resend
+	// it now instead (rate-limited per frame).
+	if sack != 0 {
+		for seq, u := range s.unacked {
+			if uint16(seq) == ack+1 && now.Sub(u.sentAt) > 100*time.Millisecond && len(s.resendQ) < 256 {
+				s.resendQ = append(s.resendQ, u.wire)
+				u.sentAt = now
+				u.tries++
+				s.unacked[seq] = u
+			}
+		}
+	}
 }
 
 // QueueRetransmits moves RTO-expired unacked frames to the resend
@@ -234,11 +265,18 @@ func (s *Sender) QueueRetransmits(now time.Time) int {
 	n := 0
 	rto := s.rtoLocked()
 	for seq, u := range s.unacked {
+		// Give up after ~10 tries: a frame the peer never ACKs
+		// (session half-dead, resolver blackholing) otherwise
+		// resends forever and floods the query budget.
+		if u.tries >= 10 {
+			delete(s.unacked, seq)
+			continue
+		}
 		wait := rto << min(u.tries, 2)
 		if wait > 4*time.Second {
 			wait = 4 * time.Second
 		}
-		if now.Sub(u.sentAt) >= wait {
+		if now.Sub(u.sentAt) >= wait && len(s.resendQ) < 256 {
 			s.resendQ = append(s.resendQ, u.wire)
 			u.sentAt = now
 			u.tries++
@@ -272,13 +310,40 @@ func (s *Sender) popLocked() *queued {
 		order = []Priority{PriorityBulk, PriorityHigh, PriorityNormal}
 	}
 	for _, p := range order {
-		if len(s.queues[p]) > 0 {
-			q := s.queues[p][0]
-			s.queues[p] = s.queues[p][1:]
-			return &q
+		if len(s.queues[p]) == 0 {
+			continue
 		}
+		// Round-robin across streams within a priority: one stream's
+		// 32KB write is ~290 upstream frames; strict FIFO let it
+		// head-of-line block every other stream (DNS included) for
+		// seconds at carrier qps.
+		idx := 0
+		for i, q := range s.queues[p] {
+			if q.stream != s.lastStream[p] {
+				idx = i
+				break
+			}
+		}
+		q := s.queues[p][idx]
+		s.queues[p] = append(s.queues[p][:idx], s.queues[p][idx+1:]...)
+		s.lastStream[p] = q.stream
+		return &q
 	}
 	return nil
+}
+
+// TryPollFrame is PollFrame drawing from the same pacing budget as
+// data: polls used to bypass the pacer (200/s on top of 1200 qps
+// data), pushing total queries past the carrier cap and getting the
+// whole session throttled. Nil when budget is exhausted.
+func (s *Sender) TryPollFrame() []byte {
+	s.mu.Lock()
+	pacer := s.pacer
+	s.mu.Unlock()
+	if pacer != nil && !pacer.Allow() {
+		return nil
+	}
+	return s.PollFrame()
 }
 
 // PollFrame builds an ACK-only frame. Callers should only send it when
@@ -313,7 +378,7 @@ func (r *Receiver) Accept(f Frame) []Frame {
 	defer r.mu.Unlock()
 	if f.Type == TypeParity {
 		paritySeq := f.Seq
-		if seq, payload, err := fecRecover(f.Payload, r.seen); err == nil {
+		if seq, payload, err := fecRecover(f.Payload, r.seen); err == nil && seq >= r.next {
 			stream := fecRecoverStream(f.Payload, seq)
 			r.buffered[seq] = Frame{Type: TypeData, StreamID: stream, Seq: seq, Payload: payload}
 			r.seen[seq] = payload

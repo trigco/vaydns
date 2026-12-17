@@ -124,7 +124,7 @@ func TestPriorityScheduler(t *testing.T) {
 }
 
 func TestPacerBudget(t *testing.T) {
-	p := NewPacer(100) // burst 10
+	p := NewPacer(100) // burst 4 (small-burst anti-flood)
 	now := time.Now()
 	p.now = func() time.Time { return now }
 	p.last = now
@@ -134,8 +134,8 @@ func TestPacerBudget(t *testing.T) {
 			allowed++
 		}
 	}
-	if allowed != 10 {
-		t.Fatalf("burst allowed %d want 10", allowed)
+	if allowed != 4 {
+		t.Fatalf("burst allowed %d want 4", allowed)
 	}
 	now = now.Add(time.Second)
 	if !p.Allow() {
@@ -210,8 +210,8 @@ func TestFECTailFlush(t *testing.T) {
 	}
 }
 
-// Regression: unacked frames must not retransmit forever (flood
-// collapse), and retransmits must not starve fresh data.
+// Regression: retransmits must not starve fresh data, and the
+// gap frame must never be deleted (permanent in-order stall).
 func TestRetransmitCapAndInterleave(t *testing.T) {
 	key := make([]byte, 32)
 	codec, _ := NewCodec(key, false)
@@ -227,8 +227,8 @@ func TestRetransmitCapAndInterleave(t *testing.T) {
 		for s.Next() != nil {
 		}
 	}
-	if s.Unacked() != 0 {
-		t.Fatalf("unacked must expire, still %d", s.Unacked())
+	if s.Unacked() != 1 {
+		t.Fatalf("gap frame must stay tracked (deleting it stalls in-order delivery forever), unacked %d", s.Unacked())
 	}
 	// Interleave: resend queue non-empty + fresh queued -> fresh
 	// must emerge within 2 Next() calls.
@@ -244,5 +244,58 @@ func TestRetransmitCapAndInterleave(t *testing.T) {
 	}
 	if got != 2 || s.Queued() != 0 {
 		t.Fatalf("interleave failed got=%d queued=%d", got, s.Queued())
+	}
+}
+
+// Regression: cumulative ACK jumping by >1 must prune every seq up
+// to it (signed diff). The uint16-wrap diff pruned only seq==ack,
+// so unacked grew forever and retransmits collapsed the session
+// after ~1min on device.
+func TestAckJumpPrunesAll(t *testing.T) {
+	key := make([]byte, 32)
+	codec, _ := NewCodec(key, false)
+	s := NewSender(codec, nil, 0, NewReceiver())
+	for i := 0; i < 50; i++ {
+		s.Queue(1, PriorityNormal, []byte("x"))
+		s.Next()
+	}
+	if s.Unacked() != 50 {
+		t.Fatalf("unacked %d want 50", s.Unacked())
+	}
+	s.OnAck(49, 0)
+	if s.Unacked() != 0 {
+		t.Fatalf("ack jump must prune all, still %d", s.Unacked())
+	}
+}
+
+// Regression: a lost FEC parity frame consumes a global seq; it
+// must be tracked for retransmit or receiver in-order delivery
+// stalls permanently at the parity seq.
+func TestParityTrackedForRetransmit(t *testing.T) {
+	key := make([]byte, 32)
+	codec, _ := NewCodec(key, true)
+	s := NewSender(codec, nil, DefaultGroupSize, NewReceiver())
+	for i := 0; i < DefaultGroupSize; i++ {
+		s.Queue(1, PriorityNormal, []byte("data"))
+	}
+	frames := 0
+	for s.Next() != nil {
+		frames++
+	}
+	// groupSize data + 1 parity, all unacked-tracked
+	if frames != DefaultGroupSize+1 {
+		t.Fatalf("frames %d want %d", frames, DefaultGroupSize+1)
+	}
+	if s.Unacked() != DefaultGroupSize+1 {
+		t.Fatalf("parity must be unacked-tracked: unacked %d want %d", s.Unacked(), DefaultGroupSize+1)
+	}
+	// ACK only the data seqs; parity (last seq) must remain and
+	// be retransmitted after RTO.
+	s.OnAck(uint16(DefaultGroupSize-1), 0)
+	if s.Unacked() != 1 {
+		t.Fatalf("only parity should remain, unacked %d", s.Unacked())
+	}
+	if n := s.QueueRetransmits(time.Now().Add(10 * time.Second)); n != 1 {
+		t.Fatalf("parity retransmit queued %d want 1", n)
 	}
 }

@@ -332,3 +332,85 @@ func TestE2EUDPAssociateDNS(t *testing.T) {
 		t.Fatalf("bad dns response % x", buf[:n])
 	}
 }
+
+// Lossy path: every 7th DNS response is dropped (data and parity
+// frames alike). Session must recover via FEC/retransmit, not stall
+// permanently at the first lost parity/gap seq — the on-device
+// "works ~1min then 0 B/s" and "public resolver never flows" bugs.
+func TestE2ELossyPath(t *testing.T) {
+	var priv [32]byte
+	rand.Read(priv[:])
+	pub, err := curve25519.X25519(priv[:], curve25519.Basepoint)
+	if err != nil {
+		t.Fatal(err)
+	}
+	echo, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer echo.Close()
+	go func() {
+		for {
+			c, err := echo.Accept()
+			if err != nil {
+				return
+			}
+			go io.Copy(c, c)
+		}
+	}()
+	srv, err := NewDNSServer("st.example.bond", priv[:], "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var calls int
+	lossy := func(wire []byte) []byte {
+		calls++
+		resp := srv.HandleQuery(wire)
+		if calls > 3 && calls%7 == 0 {
+			return nil // dropped response
+		}
+		return resp
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	client, err := NewDNSClientWithRoundTrip("st.example.bond", pub, 1200, lossy)
+	if err != nil {
+		t.Fatal(err)
+	}
+	go client.Run(ctx)
+	go ServeSocks(ctx, "127.0.0.1:11082", client.Endpoint())
+	time.Sleep(100 * time.Millisecond)
+	conn, err := net.DialTimeout("tcp", "127.0.0.1:11082", 5*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	conn.SetDeadline(time.Now().Add(30 * time.Second))
+	conn.Write([]byte{5, 1, 0})
+	greet := make([]byte, 2)
+	if _, err := io.ReadFull(conn, greet); err != nil {
+		t.Fatal(err)
+	}
+	_, portStr, _ := net.SplitHostPort(echo.Addr().String())
+	var port int
+	for _, ch := range portStr {
+		port = port*10 + int(ch-'0')
+	}
+	conn.Write([]byte{5, 1, 0, 1, 127, 0, 0, 1, byte(port >> 8), byte(port)})
+	reply := make([]byte, 10)
+	if _, err := io.ReadFull(conn, reply); err != nil {
+		t.Fatal("socks reply:", err)
+	}
+	msg := make([]byte, 32768)
+	rand.Read(msg)
+	go conn.Write(msg)
+	got := make([]byte, len(msg))
+	if _, err := io.ReadFull(conn, got); err != nil {
+		t.Fatal("lossy echo read:", err)
+	}
+	for i := range msg {
+		if got[i] != msg[i] {
+			t.Fatalf("lossy echo mismatch at %d", i)
+		}
+	}
+}

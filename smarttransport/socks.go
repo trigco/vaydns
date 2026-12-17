@@ -26,11 +26,23 @@ func ServeSocks(ctx context.Context, addr string, ep *Endpoint) error {
 // can fail (and fall back to legacy) if the SOCKS port is taken,
 // instead of reporting Connected with no listener behind the TUN.
 func ServeSocksListener(ctx context.Context, ln net.Listener, ep *Endpoint) error {
+	return ServeSocksListenerDynamic(ctx, ln, func() *Endpoint { return ep })
+}
+
+// ServeSocksListenerDynamic resolves the endpoint per connection so
+// a watchdog session reconnect (new endpoint) does not need the
+// SOCKS listener rebound behind the TUN.
+func ServeSocksListenerDynamic(ctx context.Context, ln net.Listener, get func() *Endpoint) error {
 	go func() { <-ctx.Done(); ln.Close() }()
 	for {
 		conn, err := ln.Accept()
 		if err != nil {
 			return err
+		}
+		ep := get()
+		if ep == nil {
+			conn.Close()
+			continue
 		}
 		go handleSocksConn(conn, ep)
 	}

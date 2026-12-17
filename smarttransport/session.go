@@ -31,11 +31,44 @@ type Pacer struct {
 }
 
 func NewPacer(qps float64) *Pacer {
-	burst := qps / 10
-	if burst < 1 {
-		burst = 1
+	// Small burst: qps/10 let 100 queries leave instantly at
+	// session start / after idle, which carrier and public
+	// resolvers read as a flood and throttle/blackhole.
+	burst := qps / 50
+	if burst < 4 {
+		burst = 4
+	}
+	if burst > 20 {
+		burst = 20
 	}
 	return &Pacer{qps: qps, burst: burst, tokens: burst, last: time.Now(), now: time.Now}
+}
+
+// SetQPS adjusts the rate (adaptive pacing: back off when the
+// resolver/carrier starts dropping queries, recover slowly).
+func (p *Pacer) SetQPS(qps float64) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if qps < 50 {
+		qps = 50
+	}
+	p.qps = qps
+	p.burst = qps / 50
+	if p.burst < 4 {
+		p.burst = 4
+	}
+	if p.burst > 20 {
+		p.burst = 20
+	}
+	if p.tokens > p.burst {
+		p.tokens = p.burst
+	}
+}
+
+func (p *Pacer) QPS() float64 {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.qps
 }
 
 // Allow consumes one token if available.
@@ -173,7 +206,14 @@ func (s *Sender) Next() []byte {
 				if s.recv != nil {
 					parity.Ack, parity.Sack = s.recv.AckState()
 				}
-				s.pending = append(s.pending, s.codec.Seal(*parity))
+				wire := s.codec.Seal(*parity)
+				// Track parity like data: it consumes a global seq,
+				// so a lost parity frame otherwise leaves a permanent
+				// hole in the receiver's in-order delivery and every
+				// stream stalls forever (local CAA died ~1min in,
+				// public TXT never started).
+				s.unacked[parity.Seq] = unackedFrame{wire: wire, sentAt: time.Now()}
+				s.pending = append(s.pending, wire)
 			}
 		}
 		return nil
@@ -201,7 +241,9 @@ func (s *Sender) Next() []byte {
 			if s.recv != nil {
 				parity.Ack, parity.Sack = s.recv.AckState()
 			}
-			s.pending = append(s.pending, s.codec.Seal(*parity))
+			wire := s.codec.Seal(*parity)
+			s.unacked[parity.Seq] = unackedFrame{wire: wire, sentAt: time.Now()}
+			s.pending = append(s.pending, wire)
 		}
 	}
 	wire := s.codec.Seal(f)
@@ -221,7 +263,7 @@ func (s *Sender) OnAck(ack uint16, sack uint8) {
 	for seq, u := range s.unacked {
 		_ = u
 		// cumulative: seq <= ack in low-16 space, within window
-		diff := int32(uint16(seq) - ack)
+		diff := int32(int16(uint16(seq) - ack)) // signed: uint16 wrap made diff always >=0, so only seq==ack ever pruned
 		if diff <= 0 && diff > -32768 {
 			if u.tries == 0 {
 				rtt := now.Sub(u.sentAt)
@@ -247,7 +289,7 @@ func (s *Sender) OnAck(ack uint16, sack uint8) {
 	// it now instead (rate-limited per frame).
 	if sack != 0 {
 		for seq, u := range s.unacked {
-			if uint16(seq) == ack+1 && now.Sub(u.sentAt) > 100*time.Millisecond && len(s.resendQ) < 256 {
+			if uint16(seq) == ack+1 && now.Sub(u.sentAt) > 300*time.Millisecond && len(s.resendQ) < 256 {
 				s.resendQ = append(s.resendQ, u.wire)
 				u.sentAt = now
 				u.tries++
@@ -265,13 +307,11 @@ func (s *Sender) QueueRetransmits(now time.Time) int {
 	n := 0
 	rto := s.rtoLocked()
 	for seq, u := range s.unacked {
-		// Give up after ~10 tries: a frame the peer never ACKs
-		// (session half-dead, resolver blackholing) otherwise
-		// resends forever and floods the query budget.
-		if u.tries >= 10 {
-			delete(s.unacked, seq)
-			continue
-		}
+		// Never delete an unacked frame: delivery is globally
+		// in-order, so deleting the gap frame stalls every stream
+		// permanently. After many tries just resend slowly
+		// (4s cap below + interleave + pacer prevent flooding);
+		// the session watchdog reconnects if the path is dead.
 		wait := rto << min(u.tries, 2)
 		if wait > 4*time.Second {
 			wait = 4 * time.Second

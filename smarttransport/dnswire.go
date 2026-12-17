@@ -31,7 +31,7 @@ import (
 
 var b32 = base32.StdEncoding.WithPadding(base32.NoPadding)
 
-const MaxDownstreamPayload = 1000
+const MaxDownstreamPayload = 850 // wire answer incl. long question stays <~1232: 1000B answers fragmented/dropped on carrier+public paths
 
 // MaxDownstreamPayloadCAA is the pre-base64 payload budget for CAA
 // answers (base64 inflates by 4/3, plus CAA tag overhead).
@@ -89,6 +89,9 @@ func effectiveBudget(msg *dns.Message, q dns.Question) int {
 		if rr.Type == dns.RRTypeOPT && int(rr.Class) > optSize {
 			optSize = int(rr.Class)
 		}
+	}
+	if optSize > 1232 {
+		optSize = 1232 // DNS-flag-day cap: bigger UDP answers fragment on carrier paths
 	}
 	// Wire overhead: DNS header, question (name+type+class), answer
 	// RR header + record header, OPT echo, safety margin.
@@ -407,6 +410,30 @@ func (c *DNSClient) Run(ctx context.Context) {
 	}
 	var lastActivity atomic.Int64
 	lastActivity.Store(time.Now().UnixNano())
+	var qOK, qErr atomic.Int64
+	if c.ep.sender.pacer != nil {
+		maxQPS := c.ep.sender.pacer.QPS()
+		go func() {
+			t := time.NewTicker(time.Second)
+			defer t.Stop()
+			for {
+				select {
+				case <-ctx.Done():
+					return
+				case <-t.C:
+				}
+				ok, err := qOK.Swap(0), qErr.Swap(0)
+				cur := c.ep.sender.pacer.QPS()
+				switch {
+				case err > 10 && err*4 > ok:
+					// Resolver/carrier dropping: halve (floor 150).
+					c.ep.sender.pacer.SetQPS(max(cur/2, 150))
+				case ok > 50 && cur < maxQPS:
+					c.ep.sender.pacer.SetQPS(min(cur*1.15, maxQPS))
+				}
+			}
+		}()
+	}
 	var lastPoll atomic.Int64
 	var wg sync.WaitGroup
 	for w := 0; w < workers; w++ {
@@ -465,9 +492,11 @@ func (c *DNSClient) Run(ctx context.Context) {
 				}
 				resp, err := c.queryOn(conn, frame, 2500*time.Millisecond)
 				if err != nil {
+					qErr.Add(1)
 					time.Sleep(50 * time.Millisecond)
 					continue
 				}
+				qOK.Add(1)
 				frames := unpackFrames(resp)
 				if len(frames) > 0 {
 					lastActivity.Store(time.Now().UnixNano())

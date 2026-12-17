@@ -49,10 +49,19 @@ const (
 )
 
 const (
-	FlagPriorityHigh uint8 = 1 << iota
+	// FlagMoreData: sender still has queued frames behind this one.
+	// DNS server cannot push; client polls immediately (no tiered
+	// backoff) while this flag keeps arriving. Reuses the old
+	// priority-high bit, which the receiver never consumed, so
+	// older clients simply ignore it.
+	FlagMoreData uint8 = 1 << iota
 	FlagPriorityBulk
 	FlagFin
 )
+
+// FlagPriorityHigh is kept for source compatibility; the bit now
+// carries FlagMoreData on the wire.
+const FlagPriorityHigh = FlagMoreData
 
 type Frame struct {
 	Type     FrameType

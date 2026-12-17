@@ -31,6 +31,7 @@ type Endpoint struct {
 	bytesUp            int64
 	bytesDown          int64
 	lastRetransmitScan atomic.Int64
+	moreDataUntil      atomic.Int64 // server signalled queued downstream
 }
 
 func NewEndpoint(key []byte, serverSide bool, qps float64) (*Endpoint, error) {
@@ -61,6 +62,12 @@ func (e *Endpoint) HandleWire(wire []byte) error {
 	f, err := e.codec.Open(wire)
 	if err != nil {
 		return err
+	}
+	if f.Flags&FlagMoreData != 0 {
+		// Server has more queued: keep polling at full rate.
+		// Timestamp (not bool) because 256 workers' responses
+		// arrive out of order; a stale clear must not stop polls.
+		e.moreDataUntil.Store(time.Now().Add(600 * time.Millisecond).UnixNano())
 	}
 	e.sender.OnAck(f.Ack, f.Sack)
 	for _, d := range e.recv.Accept(f) {
@@ -148,6 +155,8 @@ func (e *Endpoint) SetChunk(n int) {
 		// corrupts recovery; retransmit alone is cheaper there.
 		if n < 100 {
 			e.sender.fec = nil
+		} else if e.serverSide && e.sender.fec == nil {
+			e.sender.fec = newFECEncoder(DefaultGroupSize) // chunk grew back
 		}
 		e.sender.mu.Unlock()
 	}
@@ -205,7 +214,20 @@ func (e *Endpoint) PollFrame() []byte { return e.sender.PollFrame() }
 // TryPollFrame is PollFrame within the pacing budget (client pump).
 func (e *Endpoint) TryPollFrame() []byte { return e.sender.TryPollFrame() }
 
-func (e *Endpoint) Queued() int  { return e.sender.Queued() }
+// MoreData reports the server recently signalled queued downstream.
+func (e *Endpoint) MoreData() bool {
+	return time.Now().UnixNano() < e.moreDataUntil.Load()
+}
+
+func (e *Endpoint) Queued() int { return e.sender.Queued() }
+
+// Retransmits is the cumulative fast+RTO retransmit count
+// (telemetry: share of queries spent resending old frames).
+func (e *Endpoint) Retransmits() int64 {
+	e.sender.mu.Lock()
+	defer e.sender.mu.Unlock()
+	return e.sender.retransmits
+}
 func (e *Endpoint) Unacked() int { return e.sender.Unacked() }
 
 // Stream is a reliable ordered byte stream (net.Conn-like subset).

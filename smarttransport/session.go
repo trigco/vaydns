@@ -118,9 +118,12 @@ type Sender struct {
 	// resend queue can never starve new frames (the retransmit-flood
 	// collapse: unacked frames resent forever, ahead of everything,
 	// until the carrier throttled the whole session).
-	resendTurn bool
-	lastStream [3]uint8 // per-priority round-robin fairness
-	maxPayload int      // coalesce queued small writes up to this (0 = off)
+	resendTurn  bool
+	lastStream  [3]uint8 // per-priority round-robin fairness
+	maxPayload  int      // coalesce queued small writes up to this (0 = off)
+	ackedWin    int      // frames ACK-pruned in current loss window
+	retransmits int64    // cumulative fast+RTO retransmits (telemetry)
+	lostWin     int      // fast/RTO retransmits in current loss window
 }
 
 type unackedFrame struct {
@@ -140,9 +143,13 @@ func (s *Sender) rtoLocked() time.Duration {
 	if s.srtt == 0 {
 		return RetransmitAfter
 	}
-	rto := s.srtt*5/4 + 50*time.Millisecond
-	if rto < 350*time.Millisecond {
-		rto = 350 * time.Millisecond
+	// Owner plan: RTO 2x measured RTT. The old 1.25x+50ms fired
+	// on ordinary resolver jitter, duplicating frames into the
+	// shared qps budget. SACK fast-retransmit still covers the
+	// gap frame quickly; RTO is the backstop, not the clock.
+	rto := s.srtt * 2
+	if rto < 500*time.Millisecond {
+		rto = 500 * time.Millisecond
 	}
 	if rto > 2500*time.Millisecond {
 		rto = 2500 * time.Millisecond
@@ -156,6 +163,41 @@ func NewSender(codec *Codec, pacer *Pacer, fecGroup int, recv *Receiver) *Sender
 		s.fec = newFECEncoder(fecGroup)
 	}
 	return s
+}
+
+// queuedLocked reports frames still waiting behind the one being
+// sealed (MoreData signal for adaptive polling).
+func (s *Sender) queuedLocked() bool {
+	if len(s.pending) > 0 || len(s.resendQ) > 0 || len(s.front) > 0 {
+		return true
+	}
+	for _, q := range s.queues {
+		if len(q) > 0 {
+			return true
+		}
+	}
+	return false
+}
+
+// adaptFEClLocked tunes parity ratio to measured loss: clean path
+// 12:1 (8.3% overhead), lossy 8:1, bad 6:1 (16.7%). Fixed heavy
+// FEC wastes budget on clean paths; fixed light FEC forces RTO
+// stalls on lossy ones. Group never exceeds DefaultGroupSize so
+// parity frames stay inside the downstream chunk budget math.
+func (s *Sender) adaptFEClLocked() {
+	if s.fec == nil || s.ackedWin < 64 {
+		return
+	}
+	loss := float64(s.lostWin) / float64(s.ackedWin+s.lostWin)
+	switch {
+	case loss > 0.08:
+		s.fec.groupSize = 6
+	case loss > 0.02:
+		s.fec.groupSize = 8
+	default:
+		s.fec.groupSize = DefaultGroupSize
+	}
+	s.ackedWin, s.lostWin = 0, 0
 }
 
 func (s *Sender) Queue(stream uint8, prio Priority, payload []byte) {
@@ -230,6 +272,9 @@ func (s *Sender) Next() []byte {
 				if s.recv != nil {
 					parity.Ack, parity.Sack = s.recv.AckState()
 				}
+				if s.queuedLocked() {
+					parity.Flags |= FlagMoreData
+				}
 				wire := s.codec.Seal(*parity)
 				// Track parity like data: it consumes a global seq,
 				// so a lost parity frame otherwise leaves a permanent
@@ -278,10 +323,10 @@ func (s *Sender) Next() []byte {
 	}
 	f := Frame{Type: TypeData, StreamID: q.stream, Seq: s.seq, Payload: q.payload}
 	s.seq++
-	switch q.priority {
-	case PriorityHigh:
-		f.Flags |= FlagPriorityHigh
-	case PriorityBulk:
+	if s.queuedLocked() {
+		f.Flags |= FlagMoreData
+	}
+	if q.priority == PriorityBulk {
 		f.Flags |= FlagPriorityBulk
 	}
 	if s.recv != nil {
@@ -294,6 +339,9 @@ func (s *Sender) Next() []byte {
 			s.seq++
 			if s.recv != nil {
 				parity.Ack, parity.Sack = s.recv.AckState()
+			}
+			if s.queuedLocked() {
+				parity.Flags |= FlagMoreData
 			}
 			wire := s.codec.Seal(*parity)
 			s.unacked[parity.Seq] = unackedFrame{wire: wire, sentAt: time.Now()}
@@ -329,6 +377,7 @@ func (s *Sender) OnAck(ack uint16, sack uint8) {
 				}
 			}
 			delete(s.unacked, seq)
+			s.ackedWin++
 			pruned = true
 			continue
 		}
@@ -342,6 +391,7 @@ func (s *Sender) OnAck(ack uint16, sack uint8) {
 	}
 	if pruned {
 		s.lastAck = now
+		s.adaptFEClLocked()
 	}
 	// Fast retransmit: SACK proves later frames arrived while the
 	// gap frame (ack+1) is missing. Delivery is globally in-order,
@@ -353,6 +403,8 @@ func (s *Sender) OnAck(ack uint16, sack uint8) {
 				s.resendQ = append(s.resendQ, u.wire)
 				u.sentAt = now
 				u.tries++
+				s.lostWin++
+				s.retransmits++
 				s.unacked[seq] = u
 			}
 		}
@@ -380,6 +432,8 @@ func (s *Sender) QueueRetransmits(now time.Time) int {
 			s.resendQ = append(s.resendQ, u.wire)
 			u.sentAt = now
 			u.tries++
+			s.lostWin++
+			s.retransmits++
 			s.unacked[seq] = u
 			n++
 		}
@@ -520,6 +574,9 @@ func (s *Sender) PollFrame() []byte {
 	f := Frame{Type: TypePoll, Seq: 0x800000 | (s.pollSeq & 0x7FFFFF)}
 	if s.recv != nil {
 		f.Ack, f.Sack = s.recv.AckState()
+	}
+	if s.queuedLocked() {
+		f.Flags |= FlagMoreData
 	}
 	return s.codec.Seal(f)
 }

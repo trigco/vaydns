@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/hex"
 	"fmt"
+	log "github.com/sirupsen/logrus"
 	"net"
 	"strings"
 	"sync"
@@ -63,21 +64,33 @@ func runSmart(ctx context.Context, cfg config, cb Callback) error {
 	var lastErr error
 	everConnected := false
 	handshakeFails := 0
+	// All selected resolvers stripe one session (round-robin
+	// workers): per-resolver rate = total/N, so one resolver's
+	// rate limit is not the ceiling. Only user-selected resolvers
+	// are used — never silently add public ones to a profile the
+	// owner pointed at a local resolver.
+	resolverAddrs := make([]string, 0, len(cfg.resolvers))
+	resolverLabels := make([]string, 0, len(cfg.resolvers))
+	for _, r := range cfg.resolvers {
+		resolverAddrs = append(resolverAddrs, r.addr)
+		resolverLabels = append(resolverLabels, r.label)
+	}
+	label := strings.Join(resolverLabels, ", ")
 	for ctx.Err() == nil {
 		connected := false
-		for _, resolver := range cfg.resolvers {
+		for range 1 {
 			if ctx.Err() != nil {
 				return nil
 			}
 			report(cb, StateConnecting,
 				fmt.Sprintf("Connecting smart transport (%s via %s)…",
-					strings.ToUpper(record), resolver.label),
+					strings.ToUpper(record), label),
 				record)
 			// 1000 qps max (data+poll+retransmit share the budget,
 			// adaptive pacing backs off under resolver/carrier
 			// drops): the carrier cap measured on legacy.
-			client, err := smarttransport.NewDNSClientRecord(
-				smartDomain(cfg.domain), resolver.addr, pub, 1000, record)
+			client, err := smarttransport.NewDNSClientResolvers(
+				smartDomain(cfg.domain), resolverAddrs, pub, 1000, record)
 			if err != nil {
 				lastErr = err
 				continue
@@ -88,16 +101,18 @@ func runSmart(ctx context.Context, cfg config, cb Callback) error {
 			sessCtx, cancel := context.WithCancel(ctx)
 			curEp.Store(client.Endpoint())
 			go client.Run(sessCtx)
-			setSmartDiag(record, resolver.label, client.Endpoint())
+			setSmartDiag(record, label, client)
 			report(cb, StateConnected,
 				fmt.Sprintf("Connected · SMART · 1 session(s): %s via %s",
-					strings.ToUpper(record), resolver.label),
+					strings.ToUpper(record), label),
 				record)
 			// Watchdog: Connected-but-dead (unacked piling up, no
 			// downstream progress) must reconnect a fresh session
 			// instead of showing Connected at 0 B/s forever —
 			// local resolver died ~1min in, public never flowed.
 			ep := client.Endpoint()
+			var prevTele smarttransport.Telemetry
+			prevTeleAt := time.Now()
 			_, lastDown, _ := ep.Stats()
 			lastProgress := time.Now()
 			for ctx.Err() == nil {
@@ -119,6 +134,18 @@ func runSmart(ctx context.Context, cfg config, cb Callback) error {
 				// them mid-transfer.
 				if ackAt := ep.LastAckProgress(); ackAt.After(lastProgress) {
 					lastProgress = ackAt
+				}
+				// 2s telemetry into the app Logs screen: sent vs
+				// received qps + retransmits + avg payload shows
+				// whether polling, resolver drop, truncation or
+				// loss is the speed leak on the real device path.
+				tele := client.Telemetry()
+				if dt := time.Since(prevTeleAt).Seconds(); dt >= 1.5 {
+					log.Infof("smart telemetry sentQps=%.0f recvQps=%.0f retransmits=%d avgPayload=%dB errors=%d",
+						float64(tele.QueriesSent-prevTele.QueriesSent)/dt,
+						float64(tele.ResponsesRecv-prevTele.ResponsesRecv)/dt,
+						tele.Retransmits, tele.AvgPayload(), tele.QueryErrors)
+					prevTele, prevTeleAt = tele, time.Now()
 				}
 				if ep.Unacked() > 10 && time.Since(lastProgress) > 20*time.Second {
 					break
@@ -157,11 +184,14 @@ func runSmart(ctx context.Context, cfg config, cb Callback) error {
 type smartDiagState struct {
 	record   string
 	resolver string
-	ep       *smarttransport.Endpoint
+	client   *smarttransport.DNSClient
 	mu       sync.Mutex
 	lastDown int64
 	lastAt   time.Time
 	bps      float64
+	prevTele smarttransport.Telemetry
+	sentQps  float64
+	recvQps  float64
 }
 
 var (
@@ -169,9 +199,9 @@ var (
 	smartDiag   *smartDiagState
 )
 
-func setSmartDiag(record, resolver string, ep *smarttransport.Endpoint) {
+func setSmartDiag(record, resolver string, client *smarttransport.DNSClient) {
 	smartDiagMu.Lock()
-	smartDiag = &smartDiagState{record: record, resolver: resolver, ep: ep, lastAt: time.Now()}
+	smartDiag = &smartDiagState{record: record, resolver: resolver, client: client, lastAt: time.Now()}
 	smartDiagMu.Unlock()
 }
 
@@ -188,14 +218,18 @@ func smartDiagSession(now time.Time) *diagSession {
 	if st == nil {
 		return nil
 	}
-	up, down, active := st.ep.Stats()
+	up, down, active := st.client.Endpoint().Stats()
+	tele := st.client.Telemetry()
 	st.mu.Lock()
 	if dt := now.Sub(st.lastAt).Seconds(); dt >= 0.5 {
 		st.bps = float64(down-st.lastDown) / dt
+		st.sentQps = float64(tele.QueriesSent-st.prevTele.QueriesSent) / dt
+		st.recvQps = float64(tele.ResponsesRecv-st.prevTele.ResponsesRecv) / dt
+		st.prevTele = tele
 		st.lastDown = down
 		st.lastAt = now
 	}
-	bps := st.bps
+	bps, sentQps, recvQps := st.bps, st.sentQps, st.recvQps
 	st.mu.Unlock()
 	return &diagSession{
 		Record:        strings.ToUpper(st.record),
@@ -204,6 +238,11 @@ func smartDiagSession(now time.Time) *diagSession {
 		BytesUp:       uint64(up),
 		BytesDown:     uint64(down),
 		ActiveFlows:   active,
+		SentQps:       sentQps, RecvQps: recvQps,
+		QueriesSent:     uint64(tele.QueriesSent),
+		ResponsesRecv:   uint64(tele.ResponsesRecv),
+		Retransmits:     uint64(tele.Retransmits),
+		AvgPayloadBytes: uint64(tele.AvgPayload()),
 		Pipes: []diagPipe{{
 			Name:    st.resolver,
 			Healthy: true,

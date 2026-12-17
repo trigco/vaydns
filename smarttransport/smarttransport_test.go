@@ -2,7 +2,9 @@ package smarttransport
 
 import (
 	"bytes"
+
 	"fmt"
+	"github.com/net2share/vaydns/dns"
 	"testing"
 	"time"
 )
@@ -173,11 +175,11 @@ func BenchmarkSealOpen(b *testing.B) {
 }
 
 func TestUpstreamChunk(t *testing.T) {
-	if got := upstreamChunk("st.nitrogen.bond"); got != 113 {
-		t.Fatalf("chunk=%d want 113", got)
+	if got := upstreamChunk("st.nitrogen.bond"); got != 109 {
+		t.Fatalf("chunk=%d want 109", got)
 	}
-	if got := upstreamChunk("st.example.com"); got <= 113 {
-		t.Fatalf("shorter domain chunk=%d want >113", got)
+	if got := upstreamChunk("st.example.com"); got <= 109 {
+		t.Fatalf("shorter domain chunk=%d want >109", got)
 	}
 }
 
@@ -392,5 +394,75 @@ func TestSenderResizeSplitMerge(t *testing.T) {
 	wire := ep2.NextOutbound()
 	if len(wire) != 900+Overhead {
 		t.Fatalf("merged wire %d, want %d", len(wire), 900+Overhead)
+	}
+}
+
+// Owner-plan audit regressions (2026-12-17): MoreData adaptive
+// polling, anti-cache nonce, dynamic FEC, RTO=2xSRTT.
+func TestMoreDataFlagAndNonce(t *testing.T) {
+	dn, err := dns.ParseName("st.nitrogen.bond")
+	if err != nil {
+		t.Fatal(err)
+	}
+	cid := make([]byte, ClientIDSize)
+	frame := make([]byte, 133) // full upstream frame
+	n1, err := encodeQueryName(cid, frame, dn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	n2, _ := encodeQueryName(cid, frame, dn)
+	if n1.String() == n2.String() {
+		t.Fatal("identical retransmit produced identical QNAME (cache risk)")
+	}
+	if len(n1.String()) > 254 {
+		t.Fatalf("QNAME too long: %d", len(n1.String()))
+	}
+	gotCID, gotFrame, err := decodeQueryName(n1, dn)
+	if err != nil || len(gotCID) != ClientIDSize || len(gotFrame) != len(frame) {
+		t.Fatalf("nonce decode: %v %d %d", err, len(gotCID), len(gotFrame))
+	}
+	// Sender signals MoreData while frames remain queued.
+	key := make([]byte, 32)
+	codec, _ := NewCodec(key, true)
+	s := NewSender(codec, nil, 0, NewReceiver())
+	s.Queue(1, PriorityNormal, []byte("first"))
+	s.Queue(1, PriorityNormal, []byte("second"))
+	wire := s.Next()
+	f, err := codec.Open(wire) // same direction for test inspection
+	if err == nil {
+		_ = f
+	}
+	peer, _ := NewCodec(key, false)
+	f, err = peer.Open(wire)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if f.Flags&FlagMoreData == 0 {
+		t.Fatal("MoreData not set with queued frame behind")
+	}
+	wire = s.Next()
+	f, err = peer.Open(wire)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if f.Flags&FlagMoreData != 0 {
+		t.Fatal("MoreData set on last queued frame")
+	}
+	// RTO = 2x SRTT clamped [500ms, 2.5s].
+	s.srtt = 300 * time.Millisecond
+	if rto := s.rtoLocked(); rto != 600*time.Millisecond {
+		t.Fatalf("RTO %v, want 600ms", rto)
+	}
+	// Dynamic FEC: lossy window shrinks group, clean restores.
+	s.fec = newFECEncoder(DefaultGroupSize)
+	s.ackedWin, s.lostWin = 64, 16
+	s.adaptFEClLocked()
+	if s.fec.groupSize != 6 {
+		t.Fatalf("lossy FEC group %d, want 6", s.fec.groupSize)
+	}
+	s.ackedWin, s.lostWin = 100, 0
+	s.adaptFEClLocked()
+	if s.fec.groupSize != DefaultGroupSize {
+		t.Fatalf("clean FEC group %d, want %d", s.fec.groupSize, DefaultGroupSize)
 	}
 }

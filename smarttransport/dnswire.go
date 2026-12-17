@@ -195,10 +195,21 @@ func decodeAnswerData(qtype uint16, data []byte, domain dns.Name) ([]byte, error
 	return v, nil
 }
 
+// nonceLabelLen: per-query random label so every QNAME is unique.
+// Retransmits resend identical frame bytes; without this the name
+// repeats and a resolver with a minimum-TTL cache can answer from
+// cache instead of forwarding to the server. A 6-char first label
+// never occurs naturally (smallest frame name is ~52 chars), so
+// the server can strip it unambiguously; old clients without it
+// still decode.
+const nonceLabelLen = 6
+
 func encodeQueryName(clientID, frame []byte, domain dns.Name) (dns.Name, error) {
 	raw := append(append([]byte{}, clientID...), frame...)
 	enc := strings.ToLower(b32.EncodeToString(raw))
-	var labels [][]byte
+	var nonce [4]byte
+	rand.Read(nonce[:])
+	labels := [][]byte{[]byte(strings.ToLower(b32.EncodeToString(nonce[:]))[:nonceLabelLen])}
 	for len(enc) > 63 {
 		labels = append(labels, []byte(enc[:63]))
 		enc = enc[63:]
@@ -214,6 +225,9 @@ func decodeQueryName(name, domain dns.Name) (clientID, frame []byte, err error) 
 	trimmed, ok := name.TrimSuffix(domain)
 	if !ok {
 		return nil, nil, errors.New("smarttransport: name outside domain")
+	}
+	if len(trimmed) > 1 && len(trimmed[0]) == nonceLabelLen {
+		trimmed = trimmed[1:] // anti-cache nonce label
 	}
 	var enc []byte
 	for _, l := range trimmed {
@@ -260,10 +274,10 @@ func unpackFrames(p []byte) [][]byte {
 // upstreamChunk is the largest stream payload that fits one query
 // name for this domain: QNAME text budget 253, minus domain and label
 // dots, base32 5/8 density, minus clientID and frame overhead.
-// st.nitrogen.bond -> 113B (vs the old fixed 100B, +13% upstream).
+// st.nitrogen.bond -> ~109B after the anti-cache nonce label.
 func upstreamChunk(domain string) int {
-	enc := 253 - len(domain) - 1
-	enc -= enc / 63 // label dots
+	enc := 253 - len(domain) - 1 - (nonceLabelLen + 1) // nonce label
+	enc -= enc / 63                                    // label dots
 	raw := enc * 5 / 8
 	payload := raw - ClientIDSize - Overhead
 	if payload > 160 {
@@ -281,11 +295,13 @@ type DNSClient struct {
 	hello        *ClientHello
 	domain       dns.Name
 	qtype        uint16
-	resolver     string
+	resolver     string   // first reachable resolver (handshake conn)
+	resolvers    []string // all reachable; workers stripe across them
 	conn         *net.UDPConn
 	roundTrip    func(wire []byte) []byte // test/in-memory transport
 	rtConcurrent bool                     // roundTrip safe for concurrent workers (harness)
 	mu           sync.Mutex
+	tele         teleCounters
 }
 
 // NewDNSClientWithRoundTrip is NewDNSClient over an in-memory DNS
@@ -340,6 +356,17 @@ func NewDNSClient(domain, resolver string, serverPub []byte, qps float64) (*DNSC
 // NewDNSClientRecord is NewDNSClient with an explicit record type
 // ("txt" or "caa"); handshake runs before returning.
 func NewDNSClientRecord(domain, resolver string, serverPub []byte, qps float64, record string) (*DNSClient, error) {
+	return NewDNSClientResolvers(domain, []string{resolver}, serverPub, qps, record)
+}
+
+// NewDNSClientResolvers handshakes against every resolver in
+// parallel and stripes the session's query workers round-robin
+// across the reachable ones. Per-resolver query rate drops to
+// total/N, so a single resolver's rate limit stops being the
+// ceiling; the shared pacer still caps total qps at the carrier
+// budget. Same clientID/session on every resolver — the server
+// endpoint is shared, downstream drains to whichever query asks.
+func NewDNSClientResolvers(domain string, resolvers []string, serverPub []byte, qps float64, record string) (*DNSClient, error) {
 	qtype, err := RecordType(record)
 	if err != nil {
 		return nil, err
@@ -361,38 +388,82 @@ func NewDNSClientRecord(domain, resolver string, serverPub []byte, qps float64, 
 		return nil, err
 	}
 	ep.SetChunk(upstreamChunk(domain))
-	raddr, err := net.ResolveUDPAddr("udp", resolver)
-	if err != nil {
-		return nil, err
+	if len(resolvers) == 0 {
+		return nil, errors.New("smarttransport: no resolvers")
 	}
-	conn, err := net.DialUDP("udp", nil, raddr)
-	if err != nil {
-		return nil, err
+	if len(resolvers) > 8 {
+		resolvers = resolvers[:8] // owner plan: 5-10; cap worker spread
 	}
-	c := &DNSClient{ep: ep, hello: hello, domain: dn, qtype: qtype, resolver: resolver, conn: conn}
-	// Handshake: hello frame, verify sealed server hello. Retry a
-	// lost hello a few times (server re-seals for a known ephemeral)
-	// instead of failing over on a single dropped query.
+	c := &DNSClient{ep: ep, hello: hello, domain: dn, qtype: qtype}
+	// Parallel handshake probe: a dead resolver must not serialise
+	// 2s timeouts ahead of a live one. Collect reachable resolvers;
+	// first success starts a short grace window for the rest.
+	type hsResult struct {
+		resolver string
+		conn     *net.UDPConn
+		err      error
+	}
+	results := make(chan hsResult, len(resolvers))
+	for _, resolver := range resolvers {
+		go func(resolver string) {
+			raddr, err := net.ResolveUDPAddr("udp", resolver)
+			if err != nil {
+				results <- hsResult{resolver, nil, err}
+				return
+			}
+			conn, err := net.DialUDP("udp", nil, raddr)
+			if err != nil {
+				results <- hsResult{resolver, nil, err}
+				return
+			}
+			var lastErr error
+			for attempt := 0; attempt < 3; attempt++ {
+				resp, err := c.queryOn(conn, hello.Marshal(), 2*time.Second)
+				if err != nil {
+					lastErr = err
+					continue
+				}
+				frames := unpackFrames(resp)
+				if len(frames) == 0 {
+					lastErr = errors.New("empty response (server not reachable / subdomain not routed)")
+					continue
+				}
+				if err := VerifyServerHello(key, frames[0]); err != nil {
+					lastErr = err
+					continue
+				}
+				results <- hsResult{resolver, conn, nil}
+				return
+			}
+			conn.Close()
+			results <- hsResult{resolver, nil, lastErr}
+		}(resolver)
+	}
 	var lastErr error
-	for attempt := 0; attempt < 3; attempt++ {
-		resp, err := c.queryTimeout(hello.Marshal(), 2*time.Second)
-		if err != nil {
-			lastErr = err
-			continue
+	grace := time.NewTimer(10 * time.Second)
+	grace.Stop()
+	for received := 0; received < len(resolvers); received++ {
+		select {
+		case r := <-results:
+			if r.err != nil {
+				lastErr = r.err
+				continue
+			}
+			if c.conn == nil {
+				c.conn, c.resolver = r.conn, r.resolver
+				grace.Reset(300 * time.Millisecond)
+			} else {
+				r.conn.Close() // workers dial their own conns
+			}
+			c.resolvers = append(c.resolvers, r.resolver)
+		case <-grace.C:
+			received = len(resolvers) // stop waiting for stragglers
 		}
-		frames := unpackFrames(resp)
-		if len(frames) == 0 {
-			lastErr = errors.New("empty response (server not reachable / subdomain not routed)")
-			continue
-		}
-		if err := VerifyServerHello(key, frames[0]); err != nil {
-			lastErr = err
-			continue
-		}
-		return c, nil
 	}
-	conn.Close()
-	return nil, fmt.Errorf("smarttransport handshake: %w", lastErr)
+	if c.conn == nil {
+		return nil, fmt.Errorf("smarttransport handshake: %w", lastErr)
+	}
+	return c, nil
 }
 
 func (c *DNSClient) Endpoint() *Endpoint { return c.ep }
@@ -431,6 +502,7 @@ func (c *DNSClient) queryOn(conn *net.UDPConn, frame []byte, timeout time.Durati
 	if err != nil {
 		return nil, err
 	}
+	c.tele.sent.Add(1)
 	var respWire []byte
 	if c.roundTrip != nil {
 		if c.rtConcurrent {
@@ -441,27 +513,36 @@ func (c *DNSClient) queryOn(conn *net.UDPConn, frame []byte, timeout time.Durati
 			c.mu.Unlock()
 		}
 		if respWire == nil {
+			c.tele.errs.Add(1)
 			return nil, errors.New("smarttransport: no response")
 		}
 	} else {
 		conn.SetDeadline(time.Now().Add(timeout))
 		if _, err := conn.Write(wire); err != nil {
+			c.tele.errs.Add(1)
 			return nil, err
 		}
 		buf := make([]byte, 4096)
 		n, err := conn.Read(buf)
 		if err != nil {
+			c.tele.errs.Add(1)
 			return nil, err
 		}
 		respWire = buf[:n]
 	}
 	resp, err := dns.MessageFromWireFormat(respWire)
 	if err != nil {
+		c.tele.errs.Add(1)
 		return nil, err
 	}
+	c.tele.recv.Add(1)
 	for _, ans := range resp.Answer {
 		if ans.Type == c.qtype {
-			return decodeAnswerData(c.qtype, ans.Data, c.domain)
+			data, derr := decodeAnswerData(c.qtype, ans.Data, c.domain)
+			if derr == nil {
+				c.tele.respBytes.Add(int64(len(data)))
+			}
+			return data, derr
 		}
 	}
 	return nil, nil
@@ -522,7 +603,15 @@ func (c *DNSClient) Run(ctx context.Context) {
 			defer wg.Done()
 			conn := c.conn
 			if c.roundTrip == nil && id > 0 {
-				raddr, err := net.ResolveUDPAddr("udp", c.resolver)
+				// Round-robin across reachable resolvers: each
+				// worker pins to one resolver, spreading the
+				// shared qps budget so no single resolver's
+				// rate limit caps the session.
+				resolver := c.resolver
+				if len(c.resolvers) > 0 {
+					resolver = c.resolvers[id%len(c.resolvers)]
+				}
+				raddr, err := net.ResolveUDPAddr("udp", resolver)
 				if err != nil {
 					return
 				}
@@ -570,6 +659,8 @@ func (c *DNSClient) Run(ctx context.Context) {
 					interval := int64(50 * time.Millisecond)
 					sinceData := time.Since(time.Unix(0, lastDownstream.Load()))
 					switch {
+					case c.ep.MoreData():
+						interval = 0 // server signalled queued data: poll now
 					case c.ep.Unacked() > 0 || c.ep.Queued() > 0 || sinceData < 300*time.Millisecond:
 						interval = int64(1 * time.Millisecond)
 					case sinceData < 2*time.Second:
@@ -618,7 +709,7 @@ func (c *DNSClient) Run(ctx context.Context) {
 				for _, f := range frames {
 					c.ep.HandleWire(f)
 				}
-				if len(resp) <= 64 && c.ep.Queued() == 0 {
+				if len(resp) <= 64 && c.ep.Queued() == 0 && !c.ep.MoreData() {
 					// Empty/ACK-only downstream (len(frames)==1
 					// for the ACK frame, so the old frames==0
 					// check never fired): pause this worker so
@@ -647,6 +738,7 @@ type DNSServer struct {
 	seenEph       map[string]time.Time
 	lastPrune     time.Time
 	activeStreams int64
+	tele          teleCounters
 }
 
 type serverSession struct {
@@ -668,6 +760,7 @@ func NewDNSServer(domain string, serverPriv []byte, upstream string) (*DNSServer
 
 // HandleQuery takes a wire DNS query, returns wire response (or nil).
 func (s *DNSServer) HandleQuery(wire []byte) []byte {
+	s.tele.sent.Add(1)
 	msg, err := dns.MessageFromWireFormat(wire)
 	if err != nil || len(msg.Question) == 0 {
 		return nil
@@ -750,7 +843,9 @@ func (s *DNSServer) HandleQuery(wire []byte) []byte {
 			downstream = append(downstream, ep.PollFrame())
 		}
 	}
-	return s.respond(&msg, q, packFrames(downstream, effectiveBudget(&msg, q)))
+	packed := packFrames(downstream, effectiveBudget(&msg, q))
+	s.tele.respBytes.Add(int64(len(packed)))
+	return s.respond(&msg, q, packed)
 }
 
 func (s *DNSServer) handleHello(clientID [ClientIDSize]byte, eph [32]byte, qtype uint16, budget int) [][]byte {
@@ -813,6 +908,7 @@ func (s *DNSServer) pruneLocked() {
 }
 
 func (s *DNSServer) respond(req *dns.Message, q dns.Question, payload []byte) []byte {
+	s.tele.recv.Add(1)
 	resp := &dns.Message{
 		ID: req.ID, Flags: 0x8180,
 		Question: []dns.Question{q},
@@ -848,6 +944,32 @@ func (s *DNSServer) ServeUDP(ctx context.Context, addr string) error {
 		return err
 	}
 	go func() { <-ctx.Done(); pc.Close() }()
+	// 2s telemetry line for journalctl: received qps vs the
+	// client's sent qps shows resolver/carrier drop share.
+	go func() {
+		t := time.NewTicker(2 * time.Second)
+		defer t.Stop()
+		var prev Telemetry
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-t.C:
+			}
+			cur := s.Telemetry()
+			if cur.ServerQueries != prev.ServerQueries {
+				s.mu.Lock()
+				sessions := len(s.sessions)
+				s.mu.Unlock()
+				log.Printf("smarttransport: telemetry recvQps=%d respQps=%d avgPayload=%dB retransmits=%d sessions=%d streams=%d",
+					(cur.ServerQueries-prev.ServerQueries)/2,
+					(cur.ServerResp-prev.ServerResp)/2,
+					cur.AvgPayload(), cur.Retransmits, sessions,
+					atomic.LoadInt64(&s.activeStreams))
+			}
+			prev = cur
+		}
+	}()
 	buf := make([]byte, 4096)
 	sem := make(chan struct{}, 768) // long-poll holds queries; 256 workers/session
 	for {

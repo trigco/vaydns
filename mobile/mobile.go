@@ -36,6 +36,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"github.com/net2share/vaydns/smarttransport"
 	"net"
 	"net/url"
 	"strconv"
@@ -298,8 +299,8 @@ func parseConfig(configJSON string) (config, error) {
 			cfg.smartRecord = "txt"
 		}
 	}
-	if cfg.smartRecord != "txt" && cfg.smartRecord != "caa" {
-		return config{}, fmt.Errorf("smartRecord must be txt or caa")
+	if _, err := smarttransport.RecordType(cfg.smartRecord); err != nil {
+		return config{}, err // any of the 34 Smart record types
 	}
 
 	return cfg, nil

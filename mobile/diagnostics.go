@@ -40,18 +40,27 @@ type diagPipe struct {
 }
 
 type diagSession struct {
-	Record        string     `json:"record"`    // uppercase, e.g. "TXT"
-	Resolvers     []string   `json:"resolvers"` // user-entered labels, primary first
-	MTU           int        `json:"mtu"`       // current adaptive level
-	LatencyMs     int64      `json:"latencyMs"` // EWMA connect latency, 0 = unknown
-	ThroughputBps float64    `json:"throughputBps"`
-	BytesUp       uint64     `json:"bytesUp"`
-	BytesDown     uint64     `json:"bytesDown"`
-	Attempts      int        `json:"attempts"`
-	Errors        int        `json:"errors"`
-	Retries       int        `json:"retries"`
-	ActiveFlows   int        `json:"activeFlows"`
-	Pipes         []diagPipe `json:"pipes"` // one per resolver transport
+	Record        string   `json:"record"`    // uppercase, e.g. "TXT"
+	Resolvers     []string `json:"resolvers"` // user-entered labels, primary first
+	MTU           int      `json:"mtu"`       // current adaptive level
+	LatencyMs     int64    `json:"latencyMs"` // EWMA connect latency, 0 = unknown
+	ThroughputBps float64  `json:"throughputBps"`
+	BytesUp       uint64   `json:"bytesUp"`
+	BytesDown     uint64   `json:"bytesDown"`
+	Attempts      int      `json:"attempts"`
+	Errors        int      `json:"errors"`
+	Retries       int      `json:"retries"`
+	ActiveFlows   int      `json:"activeFlows"`
+	// Smart telemetry (0 in legacy): where queries die on the
+	// real path — sent vs received qps, retransmit share,
+	// mean downstream payload per response.
+	SentQps         float64    `json:"sentQps"`
+	RecvQps         float64    `json:"recvQps"`
+	QueriesSent     uint64     `json:"queriesSent"`
+	ResponsesRecv   uint64     `json:"responsesRecv"`
+	Retransmits     uint64     `json:"retransmits"`
+	AvgPayloadBytes uint64     `json:"avgPayloadBytes"`
+	Pipes           []diagPipe `json:"pipes"` // one per resolver transport
 }
 
 type diagDead struct {

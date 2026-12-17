@@ -5,6 +5,7 @@ import (
 	"io"
 	"net"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -25,6 +26,8 @@ type Endpoint struct {
 	OnNewStream func(*Stream)
 	closed      bool
 	chunk       int // default Write chunk (upstream query payload)
+	bytesUp     int64
+	bytesDown   int64
 }
 
 func NewEndpoint(key []byte, serverSide bool, qps float64) (*Endpoint, error) {
@@ -62,7 +65,26 @@ func (e *Endpoint) HandleWire(wire []byte) error {
 	return nil
 }
 
+// Stats returns cumulative stream payload bytes (diagnostics UI;
+// without these the app showed DOWN/UP as dashes in smart mode).
+func (e *Endpoint) Stats() (up, down int64, activeStreams int) {
+	e.mu.Lock()
+	activeStreams = len(e.streams)
+	e.mu.Unlock()
+	return atomic.LoadInt64(&e.bytesUp), atomic.LoadInt64(&e.bytesDown), activeStreams
+}
+
+// RequeueFront puts a sealed frame back at the head of the send
+// queue (it did not fit the current response budget; dropping it
+// would stall the stream until RTO retransmit).
+func (e *Endpoint) RequeueFront(wire []byte) {
+	e.sender.mu.Lock()
+	e.sender.resendQ = append([][]byte{wire}, e.sender.resendQ...)
+	e.sender.mu.Unlock()
+}
+
 func (e *Endpoint) deliver(d Frame) {
+	atomic.AddInt64(&e.bytesDown, int64(len(d.Payload)))
 	e.mu.Lock()
 	st, ok := e.streams[d.StreamID]
 	if !ok {
@@ -199,6 +221,7 @@ func (s *Stream) WriteChunked(p []byte, chunk int) (int, error) {
 		chunk = 100
 	}
 	total := len(p)
+	atomic.AddInt64(&s.ep.bytesUp, int64(total))
 	// Backpressure: cap queued frames so a fast exit cannot balloon
 	// memory / bufferbloat latency ahead of the qps budget.
 	for s.ep.sender.Queued() > 2048 && !s.ep.closed {

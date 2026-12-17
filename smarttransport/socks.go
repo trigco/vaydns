@@ -2,11 +2,13 @@ package smarttransport
 
 import (
 	"context"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"io"
 	"net"
 	"strconv"
+	"sync"
 	"time"
 )
 
@@ -17,6 +19,13 @@ func ServeSocks(ctx context.Context, addr string, ep *Endpoint) error {
 	if err != nil {
 		return err
 	}
+	return ServeSocksListener(ctx, ln, ep)
+}
+
+// ServeSocksListener serves on an already-bound listener so callers
+// can fail (and fall back to legacy) if the SOCKS port is taken,
+// instead of reporting Connected with no listener behind the TUN.
+func ServeSocksListener(ctx context.Context, ln net.Listener, ep *Endpoint) error {
 	go func() { <-ctx.Done(); ln.Close() }()
 	for {
 		conn, err := ln.Accept()
@@ -41,6 +50,14 @@ func handleSocksConn(conn net.Conn, ep *Endpoint) {
 	conn.Write([]byte{5, 0})
 	req, err := readSocksRequest(conn)
 	if err != nil {
+		return
+	}
+	if len(req) >= 2 && req[1] == 3 { // UDP ASSOCIATE
+		udpAssociate(conn, ep)
+		return
+	}
+	if len(req) < 2 || req[1] != 1 { // only CONNECT otherwise
+		conn.Write([]byte{5, 7, 0, 1, 0, 0, 0, 0, 0, 0})
 		return
 	}
 	st, err := ep.OpenStream()
@@ -158,4 +175,206 @@ func dialFromSocksRequest(req []byte, st *Stream) (net.Conn, error) {
 	}
 	st.WriteChunked([]byte{5, 0, 0, 1, 0, 0, 0, 0, 0, 0}, 100)
 	return conn, nil
+}
+
+// udpAssociate handles SOCKS5 UDP ASSOCIATE for DNS (port 53) only,
+// mirroring the legacy balancer: Android sends app DNS as UDP into
+// the TUN, tun2socks turns it into UDP ASSOCIATE, and without this
+// handler every lookup died — Connected, but nothing loaded, even
+// though TCP streams worked. Each query rides a smart stream as a
+// TCP CONNECT to the resolver's :53 with length-prefixed DNS
+// (DNS-over-TCP), exactly like the legacy path.
+func udpAssociate(ctrl net.Conn, ep *Endpoint) {
+	udp, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		ctrl.Write([]byte{5, 1, 0, 1, 0, 0, 0, 0, 0, 0})
+		return
+	}
+	defer udp.Close()
+	la := udp.LocalAddr().(*net.UDPAddr)
+	ctrl.Write([]byte{5, 0, 0, 1, 127, 0, 0, 1, byte(la.Port >> 8), byte(la.Port)})
+	ctrl.SetDeadline(time.Time{})
+	go func() {
+		io.Copy(io.Discard, ctrl)
+		udp.Close()
+	}()
+	buf := make([]byte, 65535)
+	for {
+		n, clientAddr, err := udp.ReadFromUDP(buf)
+		if err != nil {
+			return
+		}
+		pkt := append([]byte(nil), buf[:n]...)
+		go handleUDPPacket(udp, clientAddr, pkt, ep)
+	}
+}
+
+func handleUDPPacket(udp *net.UDPConn, clientAddr *net.UDPAddr, pkt []byte, ep *Endpoint) {
+	// SOCKS UDP header: RSV(2) FRAG(1) ATYP DST.ADDR DST.PORT DATA
+	if len(pkt) < 4 || pkt[2] != 0 {
+		return
+	}
+	// Reuse request parsing: synthesize VER CMD RSV + ATYP...
+	req, err := parseSocksAddr(pkt[3:])
+	if err != nil {
+		return
+	}
+	headerLen := 3 + len(req)
+	query := pkt[headerLen:]
+	if len(query) < 12 {
+		return
+	}
+	port := int(req[len(req)-2])<<8 | int(req[len(req)-1])
+	if port != 53 {
+		return // DNS only, same as legacy
+	}
+	if cached := dnsCacheGet(query); cached != nil {
+		out := append(append([]byte(nil), pkt[:headerLen]...), cached...)
+		udp.WriteToUDP(out, clientAddr)
+		return
+	}
+	st, err := ep.OpenStream()
+	if err != nil {
+		return
+	}
+	defer st.Close()
+	connect := append([]byte{5, 1, 0}, req...)
+	st.WriteChunked(connect, 100)
+	// SOCKS reply first (may merge with the DNS response).
+	buf := make([]byte, 4096)
+	n, err := readStreamTimeout(st, buf, 15*time.Second)
+	if err != nil || n < 2 {
+		return
+	}
+	replyLen := socksReplyLen(buf[:n])
+	if replyLen <= 0 || replyLen > n || buf[1] != 0 {
+		return
+	}
+	rest := append([]byte(nil), buf[replyLen:n]...)
+	var lb [2]byte
+	binary.BigEndian.PutUint16(lb[:], uint16(len(query)))
+	st.Write(append(lb[:], query...))
+	// Read length-prefixed DNS response, seeded with merged bytes.
+	for len(rest) < 2 {
+		m, err := readStreamTimeout(st, buf, 15*time.Second)
+		if err != nil {
+			return
+		}
+		rest = append(rest, buf[:m]...)
+	}
+	respLen := int(binary.BigEndian.Uint16(rest[:2]))
+	for len(rest) < 2+respLen {
+		m, err := readStreamTimeout(st, buf, 15*time.Second)
+		if err != nil {
+			return
+		}
+		rest = append(rest, buf[:m]...)
+	}
+	resp := rest[2 : 2+respLen]
+	dnsCachePut(query, resp)
+	out := append(append([]byte(nil), pkt[:headerLen]...), resp...)
+	udp.WriteToUDP(out, clientAddr)
+}
+
+// parseSocksAddr returns ATYP+addr+port from the head of p.
+func parseSocksAddr(p []byte) ([]byte, error) {
+	if len(p) < 1 {
+		return nil, errors.New("short socks addr")
+	}
+	var n int
+	switch p[0] {
+	case 1:
+		n = 1 + 4 + 2
+	case 3:
+		if len(p) < 2 {
+			return nil, errors.New("short socks addr")
+		}
+		n = 1 + 1 + int(p[1]) + 2
+	case 4:
+		n = 1 + 16 + 2
+	default:
+		return nil, fmt.Errorf("socks atyp %d", p[0])
+	}
+	if len(p) < n {
+		return nil, errors.New("short socks addr")
+	}
+	return append([]byte(nil), p[:n]...), nil
+}
+
+func readStreamTimeout(st *Stream, buf []byte, timeout time.Duration) (int, error) {
+	type res struct {
+		n   int
+		err error
+	}
+	ch := make(chan res, 1)
+	go func() {
+		n, err := st.Read(buf)
+		ch <- res{n, err}
+	}()
+	select {
+	case r := <-ch:
+		return r.n, r.err
+	case <-time.After(timeout):
+		st.Close()
+		return 0, errors.New("smarttransport: stream read timeout")
+	}
+}
+
+// --- small DNS response cache (same policy as legacy: question-keyed,
+// 60s TTL, transaction ID rewritten) ---
+
+type dnsCacheEntry struct {
+	resp    []byte
+	expires time.Time
+}
+
+var (
+	dnsCacheMu sync.Mutex
+	dnsCache   = make(map[string]dnsCacheEntry)
+)
+
+func dnsQuestionKey(msg []byte) (string, bool) {
+	if len(msg) < 12 {
+		return "", false
+	}
+	i := 12
+	for i < len(msg) && msg[i] != 0 {
+		i += int(msg[i]) + 1
+	}
+	if i+5 > len(msg) {
+		return "", false
+	}
+	return string(msg[12 : i+5]), true
+}
+
+func dnsCacheGet(query []byte) []byte {
+	key, ok := dnsQuestionKey(query)
+	if !ok {
+		return nil
+	}
+	dnsCacheMu.Lock()
+	defer dnsCacheMu.Unlock()
+	e, ok := dnsCache[key]
+	if !ok || time.Now().After(e.expires) {
+		return nil
+	}
+	out := append([]byte(nil), e.resp...)
+	out[0], out[1] = query[0], query[1]
+	return out
+}
+
+func dnsCachePut(query, resp []byte) {
+	key, ok := dnsQuestionKey(query)
+	if !ok || len(resp) < 12 {
+		return
+	}
+	dnsCacheMu.Lock()
+	defer dnsCacheMu.Unlock()
+	if len(dnsCache) > 512 {
+		dnsCache = make(map[string]dnsCacheEntry)
+	}
+	dnsCache[key] = dnsCacheEntry{
+		resp:    append([]byte(nil), resp...),
+		expires: time.Now().Add(60 * time.Second),
+	}
 }

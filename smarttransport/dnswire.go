@@ -55,6 +55,60 @@ func downstreamBudget(qtype uint16) int {
 	return MaxDownstreamPayload
 }
 
+// downstreamChunk is the largest stream payload whose sealed frame
+// (and its FEC parity frame, which adds 6+3*groupSize bytes) still
+// fits one answer of this record type. The old fixed 900B chunk made
+// every CAA downstream frame 924B against a 700B budget: packFrames
+// dropped it, retransmits dropped it again, and CAA sessions showed
+// Connected with zero traffic. TXT keeps 900B; CAA gets ~636B.
+func downstreamChunk(qtype uint16) int {
+	return downstreamChunkFor(downstreamBudget(qtype))
+}
+
+func downstreamChunkFor(budget int) int {
+	chunk := budget - Overhead - 2 - (6 + 3*DefaultGroupSize) - 8
+	if chunk > 900 {
+		chunk = 900
+	}
+	if chunk < 128 {
+		chunk = 128
+	}
+	return chunk
+}
+
+// effectiveBudget caps the answer payload so the whole wire
+// response fits the requester's EDNS UDP size. Some resolvers
+// (e.g. Quad9) advertise only 512 despite the client asking 1400;
+// a larger answer is truncated away and the session shows
+// Connected with zero traffic. The resolver's own OPT size in the
+// query it forwards to us is the authoritative cap.
+func effectiveBudget(msg *dns.Message, q dns.Question) int {
+	budget := downstreamBudget(q.Type)
+	optSize := 512
+	for _, rr := range msg.Additional {
+		if rr.Type == dns.RRTypeOPT && int(rr.Class) > optSize {
+			optSize = int(rr.Class)
+		}
+	}
+	// Wire overhead: DNS header, question (name+type+class), answer
+	// RR header + record header, OPT echo, safety margin.
+	overhead := 12 + 4 + 12 + 11 + 16
+	for _, label := range q.Name {
+		overhead += len(label) + 1
+	}
+	avail := optSize - overhead
+	if q.Type == dns.RRTypeCAA {
+		avail = avail * 3 / 4 // base64 inflation in the CAA value
+	}
+	if avail < budget {
+		budget = avail
+	}
+	if budget < 160 {
+		budget = 160
+	}
+	return budget
+}
+
 func encodeAnswerData(qtype uint16, payload []byte) []byte {
 	if qtype == dns.RRTypeCAA {
 		return dns.EncodeRDataCAA([]byte(base64.StdEncoding.EncodeToString(payload)))
@@ -353,6 +407,7 @@ func (c *DNSClient) Run(ctx context.Context) {
 	}
 	var lastActivity atomic.Int64
 	lastActivity.Store(time.Now().UnixNano())
+	var lastPoll atomic.Int64
 	var wg sync.WaitGroup
 	for w := 0; w < workers; w++ {
 		wg.Add(1)
@@ -386,6 +441,22 @@ func (c *DNSClient) Run(ctx context.Context) {
 							time.Sleep(200 * time.Millisecond)
 							continue
 						}
+					}
+					// Poll gate: polls bypass the data pacer, so
+					// 32 workers polling freely flood the resolver
+					// (~100+ qps of empties) and invite throttling
+					// that then eats real data queries. Cap polls
+					// globally: 5ms apart while data is in flight,
+					// 50ms when merely expecting downstream.
+					interval := int64(50 * time.Millisecond)
+					if c.ep.Unacked() > 0 || c.ep.Queued() > 0 {
+						interval = int64(5 * time.Millisecond)
+					}
+					now := time.Now().UnixNano()
+					last := lastPoll.Load()
+					if now-last < interval || !lastPoll.CompareAndSwap(last, now) {
+						time.Sleep(5 * time.Millisecond)
+						continue
 					}
 					frame = c.ep.PollFrame()
 				}
@@ -421,13 +492,14 @@ func (c *DNSClient) Run(ctx context.Context) {
 // DNSServer is the separate-subdomain endpoint. Sessions keyed by
 // clientID; handshake creates session (seen-ephemeral replay cache).
 type DNSServer struct {
-	domain     dns.Name
-	serverPriv []byte
-	upstream   string // SOCKS5 exit, e.g. 127.0.0.1:1080; "" = direct dial
-	mu         sync.Mutex
-	sessions   map[string]*serverSession
-	seenEph    map[string]time.Time
-	lastPrune  time.Time
+	domain        dns.Name
+	serverPriv    []byte
+	upstream      string // SOCKS5 exit, e.g. 127.0.0.1:1080; "" = direct dial
+	mu            sync.Mutex
+	sessions      map[string]*serverSession
+	seenEph       map[string]time.Time
+	lastPrune     time.Time
+	activeStreams int64
 }
 
 type serverSession struct {
@@ -460,7 +532,7 @@ func (s *DNSServer) HandleQuery(wire []byte) []byte {
 	}
 	var downstream [][]byte
 	if cid, eph, herr := ParseClientHello(frame); herr == nil {
-		downstream = s.handleHello(cid, eph)
+		downstream = s.handleHello(cid, eph, q.Type, effectiveBudget(&msg, q))
 	} else {
 		s.mu.Lock()
 		sess := s.sessions[string(clientID)]
@@ -473,21 +545,29 @@ func (s *DNSServer) HandleQuery(wire []byte) []byte {
 		}
 		ep := sess.ep
 		ep.HandleWire(frame)
-		// Drain downstream frames fitting the response budget.
+		// Drain downstream frames fitting the response budget. A
+		// frame that does not fit the REMAINING budget must go back
+		// to the head of the queue: packFrames would silently drop
+		// it and it would only return after an RTO retransmit,
+		// stalling bulk downstream on every response.
 		budget := downstreamBudget(q.Type)
 		for budget > 64 {
 			next := ep.NextOutbound()
 			if next == nil {
 				break
 			}
+			if len(next)+2 > budget {
+				ep.RequeueFront(next)
+				break
+			}
 			downstream = append(downstream, next)
 			budget -= len(next) + 2
 		}
 	}
-	return s.respond(&msg, q, packFrames(downstream, downstreamBudget(q.Type)))
+	return s.respond(&msg, q, packFrames(downstream, effectiveBudget(&msg, q)))
 }
 
-func (s *DNSServer) handleHello(clientID [ClientIDSize]byte, eph [32]byte) [][]byte {
+func (s *DNSServer) handleHello(clientID [ClientIDSize]byte, eph [32]byte, qtype uint16, budget int) [][]byte {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.pruneLocked()
@@ -513,6 +593,9 @@ func (s *DNSServer) handleHello(clientID [ClientIDSize]byte, eph [32]byte) [][]b
 	if err != nil {
 		return nil
 	}
+	// Downstream chunk must fit this record type's answer budget
+	// (CAA 700B vs TXT 1000B), parity frame included.
+	ep.SetChunk(downstreamChunkFor(budget))
 	ep.OnNewStream = func(st *Stream) { s.serveStream(st) }
 	s.sessions[string(clientID[:])] = &serverSession{ep: ep, key: key, lastSeen: time.Now()}
 	log.Printf("smarttransport: handshake ok, session %x (%d active)", clientID[:4], len(s.sessions))
@@ -600,9 +683,13 @@ func (s *DNSServer) ServeUDP(ctx context.Context, addr string) error {
 }
 
 // serveStream: first payload = SOCKS5 request; forward to upstream
-// SOCKS exit (or direct), then raw copy both ways. Downstream chunk
-// 900B fits one TXT response frame.
+// SOCKS exit (or direct), then raw copy both ways. Downstream writes
+// use the endpoint chunk sized to the session's record budget
+// (900B TXT / ~636B CAA) so every frame fits one answer.
 func (s *DNSServer) serveStream(st *Stream) {
+	active := atomic.AddInt64(&s.activeStreams, 1)
+	log.Printf("smarttransport: stream open (%d active)", active)
+	defer atomic.AddInt64(&s.activeStreams, -1)
 	head := make([]byte, 512)
 	n, err := st.Read(head)
 	if err != nil {
@@ -632,7 +719,7 @@ func (s *DNSServer) serveStream(st *Stream) {
 		for {
 			m, err := exit.Read(buf)
 			if m > 0 {
-				st.WriteChunked(buf[:m], 900)
+				st.Write(buf[:m]) // endpoint chunk = record budget
 			}
 			if err != nil {
 				st.Close()

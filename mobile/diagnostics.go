@@ -146,7 +146,11 @@ func Diagnostics() string {
 		list = lastPool.all()
 		dead = lastPool.deadList()
 	}
-	b, err := json.Marshal(buildDiagnosticsDead(list, dead, time.Now()))
+	snap := buildDiagnosticsDead(list, dead, time.Now())
+	if sd := smartDiagSession(time.Now()); sd != nil {
+		snap.Sessions = append(snap.Sessions, *sd)
+	}
+	b, err := json.Marshal(snap)
 	if err != nil {
 		return `{"v":1,"sessions":[]}`
 	}

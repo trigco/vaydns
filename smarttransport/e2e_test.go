@@ -154,3 +154,181 @@ func TestE2ELoopbackCAA(t *testing.T) {
 		t.Fatalf("echo mismatch %q", got)
 	}
 }
+
+// CAA with a payload far larger than one answer budget: regression
+// test for the fixed-900B downstream chunk that made every CAA frame
+// exceed the 700B budget and vanish (Connected, zero traffic).
+func TestE2ELoopbackCAALarge(t *testing.T) {
+	var priv [32]byte
+	rand.Read(priv[:])
+	pub, err := curve25519.X25519(priv[:], curve25519.Basepoint)
+	if err != nil {
+		t.Fatal(err)
+	}
+	echo, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer echo.Close()
+	go func() {
+		for {
+			c, err := echo.Accept()
+			if err != nil {
+				return
+			}
+			go io.Copy(c, c)
+		}
+	}()
+	srv, err := NewDNSServer("st.example.bond", priv[:], "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	client, err := NewDNSClientWithRoundTripRecord("st.example.bond", pub, 1200, "caa", srv.HandleQuery)
+	if err != nil {
+		t.Fatal(err)
+	}
+	go client.Run(ctx)
+	go ServeSocks(ctx, "127.0.0.1:11082", client.Endpoint())
+	time.Sleep(100 * time.Millisecond)
+
+	conn, err := net.DialTimeout("tcp", "127.0.0.1:11082", 5*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	conn.SetDeadline(time.Now().Add(20 * time.Second))
+	conn.Write([]byte{5, 1, 0})
+	greet := make([]byte, 2)
+	if _, err := io.ReadFull(conn, greet); err != nil {
+		t.Fatal(err)
+	}
+	_, portStr, _ := net.SplitHostPort(echo.Addr().String())
+	var port int
+	for _, ch := range portStr {
+		port = port*10 + int(ch-'0')
+	}
+	conn.Write([]byte{5, 1, 0, 1, 127, 0, 0, 1, byte(port >> 8), byte(port)})
+	reply := make([]byte, 10)
+	if _, err := io.ReadFull(conn, reply); err != nil {
+		t.Fatal("socks reply:", err)
+	}
+	msg := make([]byte, 16384)
+	rand.Read(msg)
+	go conn.Write(msg)
+	got := make([]byte, len(msg))
+	if _, err := io.ReadFull(conn, got); err != nil {
+		t.Fatal("large CAA echo read:", err)
+	}
+	for i := range msg {
+		if got[i] != msg[i] {
+			t.Fatalf("large CAA echo mismatch at %d", i)
+		}
+	}
+}
+
+// UDP ASSOCIATE DNS: app DNS arrives as UDP via TUN/tun2socks; the
+// smart SOCKS must answer it (DNS-over-TCP through a stream) or
+// nothing resolves. Fake DNS-over-TCP server on 127.0.0.1:53.
+func TestE2EUDPAssociateDNS(t *testing.T) {
+	// Some sandboxes block loopback UDP sendto (EPERM); the handler
+	// logic is still exercised in CI/device there.
+	if pc, err := net.ListenPacket("udp", "127.0.0.1:0"); err == nil {
+		_, werr := pc.WriteTo([]byte{0}, pc.LocalAddr())
+		pc.Close()
+		if werr != nil {
+			t.Skip("loopback UDP blocked:", werr)
+		}
+	}
+	dnsTCP, err := net.Listen("tcp", "127.0.0.1:53")
+	if err != nil {
+		t.Skip("cannot bind :53:", err)
+	}
+	defer dnsTCP.Close()
+	go func() {
+		for {
+			c, err := dnsTCP.Accept()
+			if err != nil {
+				return
+			}
+			go func(c net.Conn) {
+				defer c.Close()
+				lb := make([]byte, 2)
+				if _, err := io.ReadFull(c, lb); err != nil {
+					return
+				}
+				q := make([]byte, int(lb[0])<<8|int(lb[1]))
+				if _, err := io.ReadFull(c, q); err != nil {
+					return
+				}
+				resp := append([]byte(nil), q...)
+				resp[2] |= 0x80 // QR bit: pretend answer
+				c.Write([]byte{byte(len(resp) >> 8), byte(len(resp))})
+				c.Write(resp)
+			}(c)
+		}
+	}()
+
+	var priv [32]byte
+	rand.Read(priv[:])
+	pub, err := curve25519.X25519(priv[:], curve25519.Basepoint)
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv, err := NewDNSServer("st.example.bond", priv[:], "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	client, err := NewDNSClientWithRoundTripRecord("st.example.bond", pub, 1200, "caa", srv.HandleQuery)
+	if err != nil {
+		t.Fatal(err)
+	}
+	go client.Run(ctx)
+	go ServeSocks(ctx, "127.0.0.1:11083", client.Endpoint())
+	time.Sleep(100 * time.Millisecond)
+
+	ctrl, err := net.DialTimeout("tcp", "127.0.0.1:11083", 5*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ctrl.Close()
+	ctrl.SetDeadline(time.Now().Add(15 * time.Second))
+	ctrl.Write([]byte{5, 1, 0})
+	greet := make([]byte, 2)
+	if _, err := io.ReadFull(ctrl, greet); err != nil {
+		t.Fatal(err)
+	}
+	ctrl.Write([]byte{5, 3, 0, 1, 0, 0, 0, 0, 0, 0}) // UDP ASSOCIATE
+	reply := make([]byte, 10)
+	if _, err := io.ReadFull(ctrl, reply); err != nil {
+		t.Fatal("udp associate reply:", err)
+	}
+	if reply[1] != 0 {
+		t.Fatalf("udp associate code %d", reply[1])
+	}
+	udpPort := int(reply[8])<<8 | int(reply[9])
+	udp, err := net.DialUDP("udp", nil, &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: udpPort})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer udp.Close()
+	udp.SetDeadline(time.Now().Add(15 * time.Second))
+	// DNS query for example.com A, wrapped in SOCKS UDP header to 127.0.0.1:53
+	query := []byte{0x12, 0x34, 0x01, 0x00, 0, 1, 0, 0, 0, 0, 0, 0,
+		7, 'e', 'x', 'a', 'm', 'p', 'l', 'e', 3, 'c', 'o', 'm', 0, 0, 1, 0, 1}
+	pkt := append([]byte{0, 0, 0, 1, 127, 0, 0, 1, 0, 53}, query...)
+	if _, err := udp.Write(pkt); err != nil {
+		t.Fatal(err)
+	}
+	buf := make([]byte, 4096)
+	n, err := udp.Read(buf)
+	if err != nil {
+		t.Fatal("dns udp read:", err)
+	}
+	if n < 10+12 || buf[10] != 0x12 || buf[11] != 0x34 || buf[12]&0x80 == 0 {
+		t.Fatalf("bad dns response % x", buf[:n])
+	}
+}

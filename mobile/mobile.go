@@ -139,6 +139,7 @@ type config struct {
 	socksAddr      string
 	connectTimeout time.Duration
 	smartTransport bool
+	quicTransport  bool
 	smartRecord    string // "txt" (default) or "caa"
 }
 
@@ -158,6 +159,7 @@ type rawConfig struct {
 	RPS                   float64  `json:"rps"`            // per-resolver DNS query pacing
 	SharedRPS             float64  `json:"sharedRps"`      // total DNS query pacing across striped transports
 	SmartTransport        bool     `json:"smartTransport"` // experimental, default off
+	QuicTransport         bool     `json:"quicTransport"`  // experimental, default off
 	SmartRecord           string   `json:"smartRecord"`    // "txt" (default) or "caa"
 }
 
@@ -284,6 +286,7 @@ func parseConfig(configJSON string) (config, error) {
 	}
 	cfg.sharedRps = raw.SharedRPS
 	cfg.smartTransport = raw.SmartTransport
+	cfg.quicTransport = raw.QuicTransport
 	cfg.smartRecord = strings.ToLower(strings.TrimSpace(raw.SmartRecord))
 	if cfg.smartRecord == "" {
 		// Convenience: a profile whose selected records are CAA-only
@@ -660,6 +663,21 @@ func run(ctx context.Context, cfg config, cb Callback, done chan struct{}, gen i
 		mu.Unlock()
 		close(done)
 	}()
+
+	if cfg.quicTransport && cfg.transport == "udp" {
+		if err := runQUIC(ctx, cfg, cb); err == nil {
+			finalState = StateDisconnected
+			report(cb, StateDisconnected, "Stopped", "")
+			return
+		} else if ctx.Err() != nil {
+			finalState = StateDisconnected
+			return
+		} else {
+			report(cb, StateConnecting,
+				fmt.Sprintf("QUIC transport failed (%v), falling back to legacy…", err), "")
+			cfg.domain = legacyDomain(cfg.domain)
+		}
+	}
 
 	if cfg.smartTransport && cfg.transport == "udp" {
 		if err := runSmart(ctx, cfg, cb); err == nil {

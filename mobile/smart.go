@@ -35,7 +35,7 @@ func smartDomain(domain string) string {
 // the smart server (which would hang in Connecting forever).
 func legacyDomain(domain string) string {
 	parts := strings.Split(domain, ".")
-	if len(parts) >= 3 && parts[0] == "st" {
+	if len(parts) >= 3 && (parts[0] == "st" || parts[0] == "quic") {
 		parts[0] = "v"
 		return strings.Join(parts, ".")
 	}

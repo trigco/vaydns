@@ -263,6 +263,10 @@ type Client struct {
 	sent      atomic.Int64
 	recv      atomic.Int64
 	errs      atomic.Int64
+	polls     atomic.Int64
+	payload   atomic.Int64 // downstream fragment bytes received
+	lastData  atomic.Int64 // unixnano of last answer carrying fragments
+	nextPoll  atomic.Int64 // unixnano poll gate
 }
 
 func NewClient(cfg ClientConfig) (*Client, error) {
@@ -338,7 +342,17 @@ func (c *Client) worker(idx int, tokens chan struct{}) {
 			return
 		case frag = <-c.out:
 		case <-time.After(25 * time.Millisecond):
+			// Poll gate: v0.8.45 polled ~700 qps even idle
+			// (128 workers x 25ms), burning the carrier query
+			// budget data needs. Poll fast only while downstream
+			// data is actually flowing; back off hard when idle.
+			// Data fragments are never gated, and every data
+			// query also carries downstream fragments back.
+			if !c.tryPoll() {
+				continue
+			}
 			frag = PollFragment()
+			c.polls.Add(1)
 		}
 		select {
 		case <-tokens:
@@ -375,8 +389,12 @@ func (c *Client) worker(idx int, tokens chan struct{}) {
 			continue
 		}
 		c.recv.Add(1)
-		for _, f := range frags {
-			c.PC.Deliver(f)
+		if len(frags) > 0 {
+			c.lastData.Store(time.Now().UnixNano())
+			for _, f := range frags {
+				c.payload.Add(int64(len(f)))
+				c.PC.Deliver(f)
+			}
 		}
 	}
 }
@@ -389,12 +407,41 @@ func (c *Client) Stats() (sent, recv, errs int64) {
 	return c.sent.Load(), c.recv.Load(), c.errs.Load()
 }
 
+// PayloadStats: downstream fragment bytes + poll share, for
+// avgPayload telemetry (payload per response received).
+func (c *Client) PayloadStats() (payloadBytes, polls int64) {
+	return c.payload.Load(), c.polls.Load()
+}
+
+// tryPoll claims the next poll slot. Interval by downstream
+// recency: flowing 2ms, recently active 15ms, idle 80ms
+// (~12 qps idle instead of ~700).
+func (c *Client) tryPoll() bool {
+	now := time.Now()
+	var interval time.Duration
+	switch age := now.Sub(time.Unix(0, c.lastData.Load())); {
+	case c.lastData.Load() == 0:
+		interval = 15 * time.Millisecond // handshake phase
+	case age < 1500*time.Millisecond:
+		interval = 2 * time.Millisecond
+	case age < 6*time.Second:
+		interval = 15 * time.Millisecond
+	default:
+		interval = 80 * time.Millisecond
+	}
+	next := c.nextPoll.Load()
+	if now.UnixNano() < next {
+		return false
+	}
+	return c.nextPoll.CompareAndSwap(next, now.Add(interval).UnixNano())
+}
+
 // --- Server ---
 
 type ServerConfig struct {
 	Domain     string
-	AnswerSize int // packed fragment budget, default 900
-	HoldMs     int // hold-to-fill, default 40
+	AnswerSize int                  // packed fragment budget, default 900
+	HoldMs     int                  // hold-to-fill, default 40
 	OnSession  func(pc *PacketConn) // called once per new session
 }
 
@@ -409,6 +456,17 @@ type Server struct {
 	mu       sync.Mutex
 	sessions map[uint32]*serverSession
 	closed   chan struct{}
+	queries  atomic.Int64
+	answers  atomic.Int64
+	payload  atomic.Int64 // downstream fragment bytes packed
+}
+
+// Stats for journal telemetry (queries in, answers out, payload).
+func (s *Server) Stats() (queries, answers, payload int64, sessions int) {
+	s.mu.Lock()
+	sessions = len(s.sessions)
+	s.mu.Unlock()
+	return s.queries.Load(), s.answers.Load(), s.payload.Load(), sessions
 }
 
 func NewServer(cfg ServerConfig) *Server {
@@ -426,6 +484,14 @@ func (s *Server) session(id uint32) *serverSession {
 	defer s.mu.Unlock()
 	if sess, ok := s.sessions[id]; ok {
 		return sess
+	}
+	// Prune stale sessions so reconnects don't leak PacketConns.
+	now := time.Now().Unix()
+	for id, sess := range s.sessions {
+		if now-sess.last.Load() > 600 {
+			sess.pc.Close()
+			delete(s.sessions, id)
+		}
 	}
 	sess := &serverSession{queue: make(chan []byte, 8192)}
 	sess.pc = NewPacketConn("server", "client", func(f []byte) error {
@@ -470,6 +536,7 @@ func (s *Server) HandleBytes(msg []byte) []byte {
 	if err != nil {
 		return nil
 	}
+	s.queries.Add(1)
 	sess := s.session(sid)
 	sess.last.Store(time.Now().Unix())
 	sess.pc.Deliver(frag)
@@ -490,5 +557,7 @@ func (s *Server) HandleBytes(msg []byte) []byte {
 		}
 	}
 send:
+	s.answers.Add(1)
+	s.payload.Add(int64(size))
 	return BuildAnswer(id, qname, qtype, frags)
 }

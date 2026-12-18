@@ -159,6 +159,9 @@ func Diagnostics() string {
 	if sd := smartDiagSession(time.Now()); sd != nil {
 		snap.Sessions = append(snap.Sessions, *sd)
 	}
+	if qd := quicDiagSession(time.Now()); qd != nil {
+		snap.Sessions = append(snap.Sessions, *qd)
+	}
 	b, err := json.Marshal(snap)
 	if err != nil {
 		return `{"v":1,"sessions":[]}`

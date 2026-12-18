@@ -16,10 +16,13 @@ import (
 )
 
 // Server: quictransport-server -mode server -domain quic.nitrogen.bond
-//   -udp 127.0.0.1:5355 -privkey-file <same server key as legacy>
+//
+//	-udp 127.0.0.1:5355 -privkey-file <same server key as legacy>
+//
 // Client (desktop test): quictransport-server -mode client -domain
-//   quic.nitrogen.bond -resolvers 8.8.8.8:53,1.1.1.1:53 -key <pubhex>
-//   -record TXT -socks 127.0.0.1:1080
+//
+//	quic.nitrogen.bond -resolvers 8.8.8.8:53,1.1.1.1:53 -key <pubhex>
+//	-record TXT -socks 127.0.0.1:1080
 func main() {
 	mode := flag.String("mode", "client", "client|server")
 	domain := flag.String("domain", "quic.nitrogen.bond", "tunnel subdomain")
@@ -68,6 +71,22 @@ func main() {
 			log.Fatal(err)
 		}
 		log.Printf("quictransport-server server %s on %s", *domain, *udp)
+		go func() { // journal telemetry every 10s while active
+			var pq, pa, pp int64
+			for range time.Tick(10 * time.Second) {
+				q, a, p, sessions := srv.Stats()
+				if q > pq {
+					avg := int64(0)
+					if a > pa {
+						avg = (p - pp) / (a - pa)
+					}
+					log.Printf("quic telemetry recvQps=%d respQps=%d avgPayload=%dB sessions=%d streams=%d dialErr=%d authFail=%d",
+						(q-pq)/10, (a-pa)/10, avg, sessions,
+						nq.Exit.Streams.Load(), nq.Exit.DialErrors.Load(), nq.Exit.AuthFails.Load())
+				}
+				pq, pa, pp = q, a, p
+			}
+		}()
 		log.Fatal(srv.ServeUDP(conn))
 	case "client":
 		if *key == "" {

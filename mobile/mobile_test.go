@@ -320,3 +320,34 @@ func TestStartInvalidConfigDoesNotRun(t *testing.T) {
 		t.Error("IsRunning() = true after failed Start")
 	}
 }
+
+func TestDNSWorkersConfig(t *testing.T) {
+	// Auto (absent) keeps the proven total budget.
+	cfg, err := parseConfig(fmt.Sprintf(
+		`{"domain":"v.nitrogen.bond","publicKey":%q}`, testKey))
+	if err != nil {
+		t.Fatalf("parseConfig auto: %v", err)
+	}
+	if cfg.dnsWorkers != 0 || dnsWorkerBudget(cfg) != 100 {
+		t.Errorf("auto dnsWorkers=%d budget=%d, want 0/100", cfg.dnsWorkers, dnsWorkerBudget(cfg))
+	}
+	if quicWorkers(cfg) != 128 {
+		t.Errorf("auto quicWorkers=%d, want proven 128", quicWorkers(cfg))
+	}
+	// Manual budget passes through to legacy total and QUIC.
+	cfg, err = parseConfig(fmt.Sprintf(
+		`{"domain":"v.nitrogen.bond","publicKey":%q,"dnsWorkers":300}`, testKey))
+	if err != nil {
+		t.Fatalf("parseConfig 300: %v", err)
+	}
+	if dnsWorkerBudget(cfg) != 300 || quicWorkers(cfg) != 300 {
+		t.Errorf("manual budget=%d quic=%d, want 300/300", dnsWorkerBudget(cfg), quicWorkers(cfg))
+	}
+	// Out-of-range values are rejected, never silently flooding.
+	for _, bad := range []int{-1, 5, 1001} {
+		if _, err := parseConfig(fmt.Sprintf(
+			`{"domain":"v.nitrogen.bond","publicKey":%q,"dnsWorkers":%d}`, testKey, bad)); err == nil {
+			t.Errorf("dnsWorkers=%d accepted, want error", bad)
+		}
+	}
+}

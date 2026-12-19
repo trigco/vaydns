@@ -302,6 +302,9 @@ func upstreamChunk(domain string) int {
 
 // DNSClient drives one session over UDP DNS to a resolver.
 type DNSClient struct {
+	// Workers overrides the in-flight query worker count
+	// (0 = proven default 256). Pacing still caps total qps.
+	Workers      int
 	ep           *Endpoint
 	hello        *ClientHello
 	domain       dns.Name
@@ -621,6 +624,9 @@ func (c *DNSClient) Run(ctx context.Context) {
 	// of the 1000 qps pacer. 192 workers (128 at 288ms device RTT
 	// still capped at ~444 qps), pacer still caps total qps.
 	workers := 256
+	if c.Workers > 0 {
+		workers = c.Workers
+	}
 	if c.roundTrip != nil && !c.rtConcurrent {
 		workers = 1 // in-memory test transport is not concurrent
 	}
@@ -656,8 +662,8 @@ func (c *DNSClient) Run(ctx context.Context) {
 		}()
 	}
 	var lastPoll atomic.Int64
-	var lastSackPoll atomic.Int64 // last forced ext-SACK poll (gap)
-	var emptyStreak atomic.Int64  // consecutive empty/ACK-only answers
+	var lastSackPoll atomic.Int64   // last forced ext-SACK poll (gap)
+	var emptyStreak atomic.Int64    // consecutive empty/ACK-only answers
 	var lastDownstream atomic.Int64 // last response carrying data frames
 	var wg sync.WaitGroup
 	for w := 0; w < workers; w++ {

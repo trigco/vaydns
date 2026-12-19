@@ -95,6 +95,9 @@ func runSmart(ctx context.Context, cfg config, cb Callback) error {
 				lastErr = err
 				continue
 			}
+			if cfg.dnsWorkers > 0 {
+				client.Workers = cfg.dnsWorkers
+			}
 			connected = true
 			everConnected = true
 			handshakeFails = 0

@@ -134,6 +134,7 @@ type config struct {
 	recordTypes    []string
 	mtu            int     // 0 = adaptive per session
 	bufferSizeKB   int     // 0 = default 4MB smux stream buffer
+	dnsWorkers     int     // total in-flight DNS query workers, 0 = Auto (proven 100)
 	rps            float64 // per-resolver query pacing, 0 = unlimited
 	sharedRps      float64 // total query pacing across transports, 0 = default when striped
 	socksAddr      string
@@ -156,6 +157,7 @@ type rawConfig struct {
 	ConnectTimeoutSeconds float64  `json:"connectTimeoutSeconds"`
 	MTU                   int      `json:"mtu"`
 	BufferSizeKB          int      `json:"bufferSizeKB"`
+	DNSWorkers            int      `json:"dnsWorkers"`     // total in-flight DNS workers, 0 = Auto
 	RPS                   float64  `json:"rps"`            // per-resolver DNS query pacing
 	SharedRPS             float64  `json:"sharedRps"`      // total DNS query pacing across striped transports
 	SmartTransport        bool     `json:"smartTransport"` // experimental, default off
@@ -276,6 +278,10 @@ func parseConfig(configJSON string) (config, error) {
 		return config{}, errors.New("bufferSizeKB must be between 0 and 16384")
 	}
 	cfg.bufferSizeKB = raw.BufferSizeKB
+	if raw.DNSWorkers < 0 || (raw.DNSWorkers > 0 && raw.DNSWorkers < 10) || raw.DNSWorkers > 1000 {
+		return config{}, errors.New("dnsWorkers must be 0 (auto) or between 10 and 1000")
+	}
+	cfg.dnsWorkers = raw.DNSWorkers
 	if raw.RPS < 0 {
 		return config{}, errors.New("rps must be non-negative")
 	}
@@ -757,6 +763,7 @@ func run(ctx context.Context, cfg config, cb Callback, done chan struct{}, gen i
 		totalTransports += len(c.resolverList())
 	}
 	perSessionRPS := sessionPacing(cfg, len(cfg.resolvers), len(combos))
+	workerBudget := dnsWorkerBudget(cfg)
 	var wg sync.WaitGroup
 	for _, c := range combos {
 		wg.Add(1)
@@ -766,13 +773,14 @@ func run(ctx context.Context, cfg config, cb Callback, done chan struct{}, gen i
 			if perSessionRPS > 0 {
 				scfg.sharedRps = perSessionRPS
 			}
-			if totalTransports > 1 {
-				// Shared in-flight query budget across all
-				// transports, not per session.
-				c.workers = 100 / totalTransports
-				if c.workers < 8 {
-					c.workers = 8
-				}
+			// Shared in-flight query budget across all
+			// transports, not per session: the budget is the
+			// TOTAL number of DNS queries in flight, split
+			// evenly so adding records/resolvers does not
+			// multiply query flooding.
+			c.workers = workerBudget / totalTransports
+			if c.workers < 8 {
+				c.workers = 8
 			}
 			sessionWorker(runCtx, scfg, c, pool, len(combos) == 1)
 		}(c)
@@ -794,6 +802,21 @@ func run(ctx context.Context, cfg config, cb Callback, done chan struct{}, gen i
 	finalState = StateDisconnected
 	report(cb, StateDisconnected, "Stopped", "")
 	wg.Wait()
+}
+
+// dnsWorkerBudget is the total number of DNS queries allowed in
+// flight across all legacy transports. Throughput ceiling is
+// workers/RTT responses per second: the proven Auto budget (100)
+// fills the 1000 qps pacing at ~100ms RTT, but at 600-1000ms
+// loaded RTT it caps responses at ~100-166/s (~1 Mbps at typical
+// payloads) no matter what the pacer allows. A manual budget
+// raises only the in-flight ceiling; pacing still caps total qps
+// at the carrier-safe budget, so this cannot flood past it.
+func dnsWorkerBudget(cfg config) int {
+	if cfg.dnsWorkers > 0 {
+		return cfg.dnsWorkers
+	}
+	return 100
 }
 
 // effectiveSharedRPS is the default total query pacing. Uncapped
@@ -828,17 +851,15 @@ func effectiveSharedRPS(cfg config, numResolvers int) float64 {
 func attempt(ctx context.Context, cfg config, c combo, socksAddr string, mtu int, cb Callback, reportConnected bool, onConnected func(latency time.Duration, tunnel *client.Tunnel)) (bool, error) {
 	attemptStart := time.Now()
 	resolvers := c.resolverList()
-	// UDP workers: legacy single-resolver keeps 100. Striped sessions
-	// share a 50-worker total budget: each worker is an in-flight DNS
-	// query, and flooding a carrier qps cap collapses goodput.
-	workers := 100
+	// UDP workers: run() splits the total in-flight budget
+	// (dnsWorkerBudget) across transports into c.workers. The
+	// fallback keeps the proven Auto total for direct attempts.
+	workers := dnsWorkerBudget(cfg) / len(resolvers)
 	if c.workers > 0 {
 		workers = c.workers
-	} else if len(resolvers) > 1 {
-		workers = 50 / len(resolvers)
-		if workers < 10 {
-			workers = 10
-		}
+	}
+	if workers < 8 {
+		workers = 8
 	}
 	mkResolver := func(entry resolverEntry) (client.Resolver, error) {
 		r, err := client.NewResolver(client.ResolverType(cfg.transport), entry.addr)

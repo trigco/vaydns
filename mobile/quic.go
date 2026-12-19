@@ -25,6 +25,14 @@ func quicDomain(domain string) string {
 	return strings.Join(parts, ".")
 }
 
+// quicWorkers: manual DNS workers override the proven 128.
+func quicWorkers(cfg config) int {
+	if cfg.dnsWorkers > 0 {
+		return cfg.dnsWorkers
+	}
+	return 128
+}
+
 func runQUIC(ctx context.Context, cfg config, cb Callback) error {
 	record := strings.ToUpper(cfg.smartRecord)
 	if record != "NULL" {
@@ -50,7 +58,7 @@ func runQUIC(ctx context.Context, cfg config, cb Callback) error {
 		Record:    record,
 		Resolvers: resolverAddrs,
 		QPS:       1000,
-		Workers:   128,
+		Workers:   quicWorkers(cfg),
 	})
 	if err != nil {
 		return err

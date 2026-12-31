@@ -3,6 +3,8 @@ package client
 import (
 	"testing"
 	"time"
+
+	"github.com/net2share/vaydns/turbotunnel"
 )
 
 func TestPollDelayAfterSendIdleVsActive(t *testing.T) {
@@ -56,5 +58,32 @@ func TestIdlePollScheduleBounded(t *testing.T) {
 	}
 	if polls > 90 { // <=1.5 polls/s average idle, vs ~360 before
 		t.Fatalf("idle polls in 60s = %d, want <= 90", polls)
+	}
+}
+
+// Compat poll init delay is stock dnstt 500ms, wire-config gated;
+// legacy stays at the proven 25ms.
+func TestInitPollDelayForWireConfig(t *testing.T) {
+	compat := turbotunnel.WireConfig{ClientIDSize: 8, Compat: true}
+	legacy := turbotunnel.WireConfig{ClientIDSize: 2}
+	if got := initPollDelayFor(compat); got != 500*time.Millisecond {
+		t.Errorf("compat init poll delay = %v, want 500ms stock dnstt", got)
+	}
+	if got := initPollDelayFor(legacy); got != 25*time.Millisecond {
+		t.Errorf("legacy init poll delay = %v, want 25ms proven", got)
+	}
+	// Active compat sends reset to 500ms, never to the legacy 25ms.
+	if got := pollDelayAfterSendFor(initPollDelayFor(compat), 4*time.Second, false); got != 500*time.Millisecond {
+		t.Errorf("compat active reset = %v, want 500ms", got)
+	}
+	if got := pollDelayAfterSendFor(initPollDelayFor(legacy), 4*time.Second, false); got != 25*time.Millisecond {
+		t.Errorf("legacy active reset = %v, want 25ms", got)
+	}
+	// Idle compat keeps at least the 500ms floor and preserves backoff.
+	if got := pollDelayAfterSendFor(initPollDelayFor(compat), 100*time.Millisecond, true); got != 500*time.Millisecond {
+		t.Errorf("compat idle floor = %v, want 500ms", got)
+	}
+	if got := pollDelayAfterSendFor(initPollDelayFor(compat), 4*time.Second, true); got != 4*time.Second {
+		t.Errorf("compat idle backoff = %v, want 4s preserved", got)
 	}
 }

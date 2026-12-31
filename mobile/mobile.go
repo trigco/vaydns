@@ -763,6 +763,28 @@ func run(ctx context.Context, cfg config, cb Callback, done chan struct{}, gen i
 		}
 	}
 
+	// SlowDNS preflight, before any session: one dnstt poll-shaped
+	// query through the selected transport. Advisory except the
+	// definitive NXDOMAIN+SOA wrong-domain case, which fails fast
+	// with a Bangla+English error instead of burning the connect
+	// window against a domain that is not delegated to dnstt.
+	preflightHint := ""
+	if cfg.dnsttCompat {
+		report(cb, StateConnecting, "Checking SlowDNS server (preflight)…", "txt")
+		result := preflightForConfig(ctx, cfg)
+		if ctx.Err() != nil {
+			finalState = StateDisconnected
+			return
+		}
+		if result.Class == preflightWrongDomain {
+			report(cb, StateError, result.Message, "txt")
+			return
+		}
+		if result.Class != preflightAlive || result.ViaFallback {
+			preflightHint = result.Message
+		}
+	}
+
 	combos := selectSessions(cfg.recordTypes, cfg.resolvers)
 
 	var reportedMu sync.Mutex
@@ -812,9 +834,11 @@ func run(ctx context.Context, cfg config, cb Callback, done chan struct{}, gen i
 		// server: the local listener must be the raw stream forwarder
 		// itself. Wrapping it in the SOCKS balancer would deliver the
 		// SOCKS greeting bytes verbatim to sshd. One TXT session only.
-		report(cb, StateConnecting,
-			fmt.Sprintf("Connecting SlowDNS (dnstt) TXT via %s…", combos[0].resolver.label),
-			"txt")
+		msg := fmt.Sprintf("Connecting SlowDNS (dnstt) TXT via %s…", combos[0].resolver.label)
+		if preflightHint != "" {
+			msg += " " + preflightHint
+		}
+		report(cb, StateConnecting, msg, "txt")
 	} else {
 		bal, err := startBalancer(cfg.socksAddr, pool)
 		if err != nil {
@@ -866,10 +890,10 @@ func run(ctx context.Context, cfg config, cb Callback, done chan struct{}, gen i
 	// after the first session, workers retry forever until Stop.
 	deadline := time.Now().Add(cfg.connectTimeout*4 + 2*time.Second)
 	if cfg.dnsttCompat {
-		// One combo, EDNS ladder 1232->1000->512: allow each level
-		// one attempt window, then fail with diagnostics instead of
+		// One combo, EDNS ladder 1232->1000: allow each level one
+		// attempt window, then fail with diagnostics instead of
 		// silently retrying past the app's connect latch.
-		deadline = time.Now().Add(cfg.connectTimeout*3 + 10*time.Second)
+		deadline = time.Now().Add(cfg.connectTimeout*2 + 10*time.Second)
 	}
 	for pool.size() == 0 && ctx.Err() == nil && time.Now().Before(deadline) {
 		time.Sleep(200 * time.Millisecond)
@@ -928,6 +952,49 @@ func effectiveSharedRPS(cfg config, numResolvers int) float64 {
 	}
 }
 
+// Compat (provider SlowDNS/dnstt) transport tuning. Stock
+// dnstt-server may hold a poll answer ~1s waiting for downstream
+// data, and a slow recursive path can take longer still, so the
+// per-query UDP deadline is 5s (Nitrogen legacy keeps 500ms).
+// Workers cap at 64: enough polls in flight to fill the held-poll
+// pipeline without Nitrogen's 100-worker flood tripping provider /
+// resolver rate limits.
+const (
+	compatUDPWorkersCap = 64
+	compatUDPTimeout    = 5 * time.Second
+)
+
+// compatWorkers caps the UDP worker count for a compat attempt.
+func compatWorkers(workers int) int {
+	if workers > compatUDPWorkersCap {
+		return compatUDPWorkersCap
+	}
+	return workers
+}
+
+// shouldFastFailNXDomain reports whether a compat attempt should
+// abort early on an NXDOMAIN flood. Only when zero NOERROR
+// responses have been seen: a single NOERROR proves the
+// authoritative server accepted our names (live dnstt poll answers
+// are NOERROR empty TXT), so a later NXDOMAIN mix is forged /
+// transient and must not kill a working attempt.
+func shouldFastFailNXDomain(forged client.ForgedStats, noErrorResponses uint64, elapsed time.Duration) bool {
+	if elapsed < 4*time.Second || noErrorResponses > 0 {
+		return false
+	}
+	return forged.Total >= 30 && forged.NXDOMAIN*5 >= forged.Total*4
+}
+
+// attemptDiagnostics renders the response counters for a failed
+// attempt: responses/empty/truncated/maxRespBytes plus forged
+// error breakdown. No domain or key, safe for locked profiles.
+func attemptDiagnostics(forged client.ForgedStats, resp client.ResponseStats) string {
+	return fmt.Sprintf("responses=%d noerror=%d empty=%d truncated=%d maxRespBytes=%d forgedTotal=%d nxdomain=%d servfail=%d other=%d",
+		resp.Responses, resp.NoErrorResponses, resp.EmptyResponses,
+		resp.TruncatedResponses, resp.MaxResponseBytes,
+		forged.Total, forged.NXDOMAIN, forged.SERVFAIL, forged.Other)
+}
+
 // serverForAttempt builds the tunnel-server config for one combo. The
 // dnsttCompat bit is the whole SlowDNS fix: without it the fork uses
 // its 2-byte ClientID / short-QNAME wire format, which provider
@@ -943,12 +1010,13 @@ func serverForAttempt(cfg config, c combo) (client.TunnelServer, error) {
 	return server, nil
 }
 
-// logAttemptFailure records one combo's failure with forged-response
-// counters. It deliberately omits domain/public key: combo carries only
-// record type + resolver label, safe for locked profiles.
-func logAttemptFailure(cfg config, c combo, mtu int, forged client.ForgedStats, err error) {
-	log.Warnf("dns attempt failed combo=%s dnsttCompat=%v mtu=%d forgedTotal=%d nxdomain=%d servfail=%d other=%d err=%v",
-		c, cfg.dnsttCompat, mtu, forged.Total, forged.NXDOMAIN, forged.SERVFAIL, forged.Other, err)
+// logAttemptFailure records one combo's failure with response and
+// forged-response counters. It deliberately omits domain/public
+// key: combo carries only record type + resolver label, safe for
+// locked profiles.
+func logAttemptFailure(cfg config, c combo, mtu int, forged client.ForgedStats, resp client.ResponseStats, err error) {
+	log.Warnf("dns attempt failed combo=%s dnsttCompat=%v mtu=%d %s err=%v",
+		c, cfg.dnsttCompat, mtu, attemptDiagnostics(forged, resp), err)
 }
 
 // attempt runs one combination until the parent context is cancelled, the
@@ -968,11 +1036,8 @@ func attempt(ctx context.Context, cfg config, c combo, socksAddr string, mtu int
 	if c.workers > 0 {
 		workers = c.workers
 	}
-	if cfg.dnsttCompat && workers > 32 {
-		// dnstt-client is a single-session client; Nitrogen's 100-worker
-		// query flood can trip provider/resolver rate limits. 32 keeps
-		// enough polls in flight without changing the wire protocol.
-		workers = 32
+	if cfg.dnsttCompat {
+		workers = compatWorkers(workers)
 	}
 	if workers < 8 {
 		workers = 8
@@ -981,17 +1046,19 @@ func attempt(ctx context.Context, cfg config, c combo, socksAddr string, mtu int
 		r, err := client.NewResolver(client.ResolverType(cfg.transport), entry.addr)
 		if err == nil {
 			r.UDPWorkers = workers
+			if cfg.dnsttCompat {
+				// dnstt-server may hold a poll answer ~1s
+				// waiting for downstream data; the 500ms
+				// Nitrogen per-query deadline would discard
+				// it. 5s also covers slow recursive paths.
+				r.UDPTimeout = compatUDPTimeout
+			}
 		}
 		return r, err
 	}
 	resolver, err := mkResolver(resolvers[0])
 	if err != nil {
 		return false, err
-	}
-	if cfg.dnsttCompat {
-		// dnstt-server may hold a poll answer ~1s waiting for downstream
-		// data; the 500ms Nitrogen per-query deadline would discard it.
-		resolver.UDPTimeout = 2 * time.Second
 	}
 	server, err := serverForAttempt(cfg, c)
 	if err != nil {
@@ -1041,9 +1108,9 @@ func attempt(ctx context.Context, cfg config, c combo, socksAddr string, mtu int
 		}
 	}
 	if cfg.dnsttCompat {
-		// EDNS downstream cap ladder 1232 -> 1000 -> 512 (mtu is the
-		// level); KCP MTU stays adaptive from the full-length QNAME,
-		// so no MaxMTU cap here.
+		// EDNS downstream cap ladder 1232 -> 1000 (mtu is the
+		// level, no 512 resting level); KCP MTU stays adaptive
+		// from the full-length QNAME, so no MaxMTU cap here.
 		tunnel.EDNSSize = mtu
 		if tunnel.EDNSSize <= 0 {
 			tunnel.EDNSSize = 1232
@@ -1104,11 +1171,14 @@ func attempt(ctx context.Context, cfg config, c combo, socksAddr string, mtu int
 	})
 	defer timer.Stop()
 
+	var nxdomainAbort atomic.Bool
 	if cfg.dnsttCompat {
 		// Fast-fail a wrong NS domain / non-TXT path: a flood of
-		// NXDOMAIN with no session means the authoritative server
-		// is rejecting our names; step the EDNS ladder / surface
-		// diagnostics instead of burning the whole attempt window.
+		// NXDOMAIN with no session and zero NOERROR responses
+		// means the authoritative server is rejecting our names;
+		// step the EDNS ladder / surface diagnostics instead of
+		// burning the whole attempt window. Any NOERROR proves
+		// the names are accepted, so the flood alone never aborts.
 		go func() {
 			tick := time.NewTicker(time.Second)
 			defer tick.Stop()
@@ -1119,14 +1189,12 @@ func attempt(ctx context.Context, cfg config, c combo, socksAddr string, mtu int
 				case <-connected:
 					return
 				case <-tick.C:
-					if time.Since(attemptStart) < 4*time.Second {
-						continue
-					}
 					forged := tunnel.ForgedStats()
-					if forged.Total >= 30 &&
-						forged.NXDOMAIN*5 >= forged.Total*4 {
-						log.Warnf("dns attempt abort combo=%s stage=nxdomain-flood forgedTotal=%d nxdomain=%d",
-							c, forged.Total, forged.NXDOMAIN)
+					resp := tunnel.ResponseStats()
+					if shouldFastFailNXDomain(forged, resp.NoErrorResponses, time.Since(attemptStart)) {
+						log.Warnf("dns attempt abort combo=%s stage=nxdomain-flood %s",
+							c, attemptDiagnostics(forged, resp))
+						nxdomainAbort.Store(true)
 						cancelAttempt()
 						return
 					}
@@ -1175,9 +1243,11 @@ func attempt(ctx context.Context, cfg config, c combo, socksAddr string, mtu int
 	}
 
 	err = tunnel.ListenAndServeContext(attemptCtx, socksAddr)
+	forged := tunnel.ForgedStats()
+	respStats := tunnel.ResponseStats()
+	diag := attemptDiagnostics(forged, respStats)
 	if err != nil && ctx.Err() == nil {
-		forged := tunnel.ForgedStats()
-		logAttemptFailure(cfg, c, mtu, forged, err)
+		logAttemptFailure(cfg, c, mtu, forged, respStats, err)
 	}
 	if reason, ok := stepDownReason.Load().(string); ok && reason != "" && ctx.Err() == nil {
 		return true, fmt.Errorf("%s MTU%d: %w (%s)", c, mtu, errMTUStepDown, reason)
@@ -1195,10 +1265,13 @@ func attempt(ctx context.Context, cfg config, c combo, socksAddr string, mtu int
 		if err == nil {
 			err = errors.New("tunnel exited unexpectedly")
 		}
-		return true, fmt.Errorf("%s: %w", c, err)
+		return true, fmt.Errorf("%s: %w (%s)", c, err, diag)
+	}
+	if nxdomainAbort.Load() {
+		return false, fmt.Errorf("%s: NXDOMAIN flood with zero NOERROR responses, server rejecting tunnel names (%s)", c, diag)
 	}
 	if attemptCtx.Err() != nil {
-		return false, fmt.Errorf("%s: no session within %s", c, cfg.connectTimeout)
+		return false, fmt.Errorf("%s: no session within %s (%s)", c, cfg.connectTimeout, diag)
 	}
-	return false, fmt.Errorf("%s: %w", c, err)
+	return false, fmt.Errorf("%s: %w (%s)", c, err, diag)
 }

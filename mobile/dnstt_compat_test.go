@@ -4,6 +4,9 @@ import (
 	"errors"
 	"strings"
 	"testing"
+	"time"
+
+	"github.com/net2share/vaydns/client"
 )
 
 const compatBase = `"domain":"ns.example.com","publicKey":"` +
@@ -70,7 +73,8 @@ func TestServerForAttemptSetsDnsttCompat(t *testing.T) {
 
 func TestMtuLevelsForConfigCompatEdnsLadder(t *testing.T) {
 	got := mtuLevelsForConfig(config{dnsttCompat: true, mtu: 1400})
-	want := []int{1232, 1000, 512}
+	// No 512 resting level: 1000 is the compat floor.
+	want := []int{1232, 1000}
 	if len(got) != len(want) {
 		t.Fatalf("levels = %v, want %v", got, want)
 	}
@@ -96,5 +100,58 @@ func TestAttemptErrorSummaryPerCombo(t *testing.T) {
 	}
 	if strings.Contains(summary, "example.com") {
 		t.Errorf("summary leaks domain: %q", summary)
+	}
+}
+
+func TestCompatUDPParams(t *testing.T) {
+	if compatUDPTimeout != 5*time.Second {
+		t.Errorf("compatUDPTimeout = %v, want 5s", compatUDPTimeout)
+	}
+	if compatUDPWorkersCap != 64 {
+		t.Errorf("compatUDPWorkersCap = %d, want 64", compatUDPWorkersCap)
+	}
+	for in, want := range map[int]int{8: 8, 32: 32, 64: 64, 100: 64, 300: 64} {
+		if got := compatWorkers(in); got != want {
+			t.Errorf("compatWorkers(%d) = %d, want %d", in, got, want)
+		}
+	}
+}
+
+func TestShouldFastFailNXDomainOnlyWithZeroNoError(t *testing.T) {
+	flood := client.ForgedStats{Total: 40, NXDOMAIN: 40}
+	if !shouldFastFailNXDomain(flood, 0, 5*time.Second) {
+		t.Error("NXDOMAIN flood with zero NOERROR must fast-fail")
+	}
+	if shouldFastFailNXDomain(flood, 1, 5*time.Second) {
+		t.Error("one NOERROR proves names accepted; must not fast-fail")
+	}
+	if shouldFastFailNXDomain(flood, 0, 2*time.Second) {
+		t.Error("must not fast-fail inside the 4s grace")
+	}
+	mixed := client.ForgedStats{Total: 40, NXDOMAIN: 20, SERVFAIL: 20}
+	if shouldFastFailNXDomain(mixed, 0, 5*time.Second) {
+		t.Error("NXDOMAIN minority must not fast-fail")
+	}
+	small := client.ForgedStats{Total: 10, NXDOMAIN: 10}
+	if shouldFastFailNXDomain(small, 0, 5*time.Second) {
+		t.Error("below flood threshold must not fast-fail")
+	}
+}
+
+func TestAttemptDiagnosticsFields(t *testing.T) {
+	diag := attemptDiagnostics(
+		client.ForgedStats{Total: 40, NXDOMAIN: 30, SERVFAIL: 9, Other: 1},
+		client.ResponseStats{
+			Responses: 12, NoErrorResponses: 12, EmptyResponses: 10,
+			TruncatedResponses: 3, MaxResponseBytes: 1232,
+		},
+	)
+	for _, want := range []string{
+		"responses=12", "noerror=12", "empty=10", "truncated=3",
+		"maxRespBytes=1232", "nxdomain=30", "servfail=9",
+	} {
+		if !strings.Contains(diag, want) {
+			t.Errorf("diag %q missing %q", diag, want)
+		}
 	}
 }

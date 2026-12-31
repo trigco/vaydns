@@ -246,8 +246,13 @@ type Tunnel struct {
 	dnsPacketConn *DNSPacketConn
 	// Striped transports (len > 1 only when ExtraResolvers set). mu
 	// guards mux/transports for TransportStats during reconnects.
-	transportMu  sync.Mutex
-	transports   []transportLayer
+	transportMu sync.Mutex
+	transports  []transportLayer
+	// Last aggregated counters, snapshotted in closeTransportLayers
+	// so failure diagnostics read after ListenAndServe returns
+	// (transports already torn down) are not all zero.
+	lastForged   ForgedStats
+	lastResponse ResponseStats
 	mux          *MuxPacketConn
 	kcpConn      *kcp.UDPSession
 	noiseChannel io.ReadWriteCloser
@@ -293,13 +298,7 @@ func (t *Tunnel) kcpRemoteAddr() net.Addr {
 	return t.remoteAddr
 }
 
-// ForgedStats aggregates forged/error DNS response counters across
-// transports (NXDOMAIN/SERVFAIL/...). Safe during reconnects; zero when
-// no transport has started. Used for per-attempt diagnostics.
-func (t *Tunnel) ForgedStats() ForgedStats {
-	t.transportMu.Lock()
-	layers := append([]transportLayer(nil), t.transports...)
-	t.transportMu.Unlock()
+func aggregateForgedStats(layers []transportLayer) ForgedStats {
 	var out ForgedStats
 	for _, l := range layers {
 		if l.forgedStats == nil {
@@ -312,6 +311,66 @@ func (t *Tunnel) ForgedStats() ForgedStats {
 		out.Other += s.Other
 	}
 	return out
+}
+
+func aggregateResponseStats(layers []transportLayer) ResponseStats {
+	var out ResponseStats
+	for _, l := range layers {
+		if l.dnsConn == nil {
+			continue
+		}
+		ds := l.dnsConn.Stats()
+		out.Responses += ds.Responses
+		out.NoErrorResponses += ds.NoErrorResponses
+		out.EmptyResponses += ds.EmptyResponses
+		out.TruncatedResponses += ds.TruncatedResponses
+		if ds.MaxResponseBytes > out.MaxResponseBytes {
+			out.MaxResponseBytes = ds.MaxResponseBytes
+		}
+	}
+	return out
+}
+
+// ForgedStats aggregates forged/error DNS response counters across
+// transports (NXDOMAIN/SERVFAIL/...). Safe during reconnects; zero when
+// no transport has started. After teardown it returns the snapshot
+// taken in closeTransportLayers, so per-attempt failure diagnostics
+// are not zeroed by the teardown itself.
+func (t *Tunnel) ForgedStats() ForgedStats {
+	t.transportMu.Lock()
+	layers := append([]transportLayer(nil), t.transports...)
+	last := t.lastForged
+	t.transportMu.Unlock()
+	if len(layers) == 0 {
+		return last
+	}
+	return aggregateForgedStats(layers)
+}
+
+// ResponseStats aggregates downstream response counters across
+// transports for failure diagnostics: how many NOERROR responses
+// arrived, how many were empty, how many were truncated, and the
+// largest response seen. Zero when no transport has started.
+type ResponseStats struct {
+	Responses          uint64 // valid responses seen
+	NoErrorResponses   uint64 // QR=1 RCODE=NOERROR responses exactly
+	EmptyResponses     uint64 // subset carrying no data packet
+	TruncatedResponses uint64 // TC bit set
+	MaxResponseBytes   uint64 // largest response wire size
+}
+
+// ResponseStats returns the aggregated response counters. Safe
+// during reconnects; after teardown it returns the snapshot taken
+// in closeTransportLayers (see ForgedStats).
+func (t *Tunnel) ResponseStats() ResponseStats {
+	t.transportMu.Lock()
+	layers := append([]transportLayer(nil), t.transports...)
+	last := t.lastResponse
+	t.transportMu.Unlock()
+	if len(layers) == 0 {
+		return last
+	}
+	return aggregateResponseStats(layers)
 }
 
 // TransportStats returns per-transport striping stats, or nil when not
@@ -475,6 +534,25 @@ func (t *Tunnel) effectiveKCPFastResend() int {
 		return t.KCPFastResend
 	}
 	return 2
+}
+
+// kcpNoDelayParams returns the SetNoDelay(nodelay, interval, resend,
+// nc) arguments. Compat uses stock dnstt-client's (0,0,0,1): no
+// nodelay, default 100ms interval, no fast resend, congestion
+// control off. Provider servers are tuned for that cadence; the
+// Nitrogen legacy tuning (1,10,fastResend,1) retransmits far more
+// aggressively than a held-poll dnstt path can usefully carry.
+// Legacy is unchanged.
+func (t *Tunnel) kcpNoDelayParams() (nodelay, interval, resend, nc int) {
+	if t.TunnelServer.DnsttCompat {
+		return 0, 0, 0, 1
+	}
+	return 1, 10, t.effectiveKCPFastResend(), 1
+}
+
+func (t *Tunnel) applyKCPNoDelay(conn *kcp.UDPSession) {
+	nodelay, interval, resend, nc := t.kcpNoDelayParams()
+	conn.SetNoDelay(nodelay, interval, resend, nc)
 }
 
 func (t *Tunnel) effectiveKCPWindowSize() int {
@@ -668,7 +746,7 @@ func (t *Tunnel) InitiateKCPConn(mtu int) error {
 	}
 	log.Infof("session %08x ready", conn.GetConv())
 	conn.SetStreamMode(true)
-	conn.SetNoDelay(1, 10, t.effectiveKCPFastResend(), 1)
+	t.applyKCPNoDelay(conn)
 	conn.SetWindowSize(t.effectiveKCPWindowSize(), t.effectiveKCPWindowSize())
 	if rc := conn.SetMtu(mtu); !rc {
 		conn.Close()
@@ -874,6 +952,11 @@ func (t *Tunnel) closeTransportLayers() {
 	t.transportMu.Lock()
 	mux := t.mux
 	layers := t.transports
+	if len(layers) > 0 {
+		// Preserve diagnostics past teardown (see ForgedStats).
+		t.lastForged = aggregateForgedStats(layers)
+		t.lastResponse = aggregateResponseStats(layers)
+	}
 	t.mux = nil
 	t.transports = nil
 	t.dnsPacketConn = nil
@@ -1116,7 +1199,7 @@ func (t *Tunnel) createSession(ctx context.Context, mtu int) (*kcp.UDPSession, *
 	}
 	log.Infof("session %08x ready", conn.GetConv())
 	conn.SetStreamMode(true)
-	conn.SetNoDelay(1, 10, t.effectiveKCPFastResend(), 1)
+	t.applyKCPNoDelay(conn)
 	conn.SetWindowSize(t.effectiveKCPWindowSize(), t.effectiveKCPWindowSize())
 	if rc := conn.SetMtu(mtu); !rc {
 		conn.Close()

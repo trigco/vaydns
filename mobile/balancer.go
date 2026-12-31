@@ -513,11 +513,13 @@ var mtuLadderAll = []int{1500, 1400, 1232, 1000, 512}
 // escape a truncating local resolver).
 // mtuLevelsForConfig returns the MTU ladder for a run. dnsttCompat
 // levels are EDNS downstream caps (1232 = dnstt-server default, then
-// 1000, then 512 for resolvers that truncate/filter large TXT
-// answers); KCP MTU itself stays adaptive from the full-length QNAME.
+// 1000). There is deliberately no 512 resting level: stock dnstt
+// answers do not fit usefully in 512, so resting there only pins a
+// dead session; 1000 is the floor and the ladder retries from there.
+// KCP MTU itself stays adaptive from the full-length QNAME.
 func mtuLevelsForConfig(cfg config) []int {
 	if cfg.dnsttCompat {
-		return []int{1232, 1000, 512}
+		return []int{1232, 1000}
 	}
 	return mtuLevelsFor(cfg.mtu)
 }

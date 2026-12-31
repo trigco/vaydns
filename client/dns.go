@@ -32,7 +32,12 @@ const (
 	// to a maximum of maxPollDelay. The poll timer is reset to
 	// initPollDelay whenever an a send occurs that is not the result of the
 	// poll timer expiring.
-	initPollDelay       = 25 * time.Millisecond // proven; 10ms flooded pacing budget with empty polls (v0.8.26 speed regression)
+	initPollDelay = 25 * time.Millisecond // proven; 10ms flooded pacing budget with empty polls (v0.8.26 speed regression)
+	// dnsttInitPollDelay is stock dnstt-client's initial poll delay.
+	// Provider SlowDNS servers hold poll answers waiting for
+	// downstream data; Nitrogen's 25ms reset floods them with polls
+	// that mostly return empty and can trip resolver rate limits.
+	dnsttInitPollDelay  = 500 * time.Millisecond
 	maxPollDelay        = 10 * time.Second
 	pollDelayMultiplier = 2.0
 
@@ -225,9 +230,14 @@ type DNSPacketConn struct {
 	// Efficiency counters (bytes-per-query diagnostics): every DNS
 	// query actually sent, how many were empty polls, responses seen,
 	// and downstream payload bytes carried by those responses.
-	queriesSent      atomic.Uint64
-	pollQueriesSent  atomic.Uint64
-	responsesSeen    atomic.Uint64
+	queriesSent     atomic.Uint64
+	pollQueriesSent atomic.Uint64
+	responsesSeen   atomic.Uint64
+	// noErrorResponses counts QR=1 RCODE=NOERROR responses exactly.
+	// The compat NXDOMAIN fast-fail keys on this being zero: any
+	// NOERROR proves the authoritative server accepted our names,
+	// so a later NXDOMAIN mix must not abort the attempt.
+	noErrorResponses atomic.Uint64
 	respPayloadBytes atomic.Uint64
 	emptyResponses   atomic.Uint64
 	// Local/ISP resolvers often pass the small handshake but break bulk
@@ -342,6 +352,7 @@ type DNSStats struct {
 	Queries          uint64 // DNS queries sent (data + poll)
 	PollQueries      uint64 // subset of Queries that were empty polls
 	Responses        uint64 // valid responses seen
+	NoErrorResponses uint64 // QR=1 RCODE=NOERROR responses exactly
 	EmptyResponses   uint64 // responses carrying no data packet
 	RespPayloadBytes uint64 // downstream payload bytes in responses
 	// TruncatedResponses counts responses with the TC bit set: the
@@ -371,6 +382,7 @@ func (c *DNSPacketConn) Stats() DNSStats {
 		Queries:            c.queriesSent.Load(),
 		PollQueries:        c.pollQueriesSent.Load(),
 		Responses:          c.responsesSeen.Load(),
+		NoErrorResponses:   c.noErrorResponses.Load(),
 		EmptyResponses:     c.emptyResponses.Load(),
 		RespPayloadBytes:   c.respPayloadBytes.Load(),
 		TruncatedResponses: c.truncatedResponses.Load(),
@@ -505,6 +517,9 @@ func (c *DNSPacketConn) recvLoop(transport net.PacketConn) error {
 			// drives MTU step-down: retrying at the same EDNS size
 			// will keep losing every large downstream response.
 			c.truncatedResponses.Add(1)
+		}
+		if resp.Flags&0x8000 != 0 && resp.Flags&0x000f == dns.RcodeNoError {
+			c.noErrorResponses.Add(1)
 		}
 		payload, isForged := dnsResponsePayload(&resp, c.domain, c.rrType)
 		if !isForged {
@@ -683,15 +698,35 @@ func (c *DNSPacketConn) send(transport net.PacketConn, p []byte, addr net.Addr) 
 	return err
 }
 
+// initPollDelayFor returns the initial/reset poll delay for a wire
+// config: stock dnstt 500ms in compat mode, proven Nitrogen 25ms
+// otherwise. Wire-config gated so the legacy path is untouched.
+func initPollDelayFor(wc turbotunnel.WireConfig) time.Duration {
+	if wc.IsDnstt() {
+		return dnsttInitPollDelay
+	}
+	return initPollDelay
+}
+
 // pollDelayAfterSend is the poll delay to arm after a non-timer send.
 // Idle sends keep at least idlePollDelay; active sends reset to the
 // fast initPollDelay so downstream latency is unchanged under load.
 func pollDelayAfterSend(current time.Duration, idle bool) time.Duration {
+	return pollDelayAfterSendFor(initPollDelay, current, idle)
+}
+
+// pollDelayAfterSendFor is pollDelayAfterSend with a wire-config
+// initial delay (500ms compat / 25ms legacy).
+func pollDelayAfterSendFor(init, current time.Duration, idle bool) time.Duration {
 	if !idle {
-		return initPollDelay
+		return init
 	}
-	if current < idlePollDelay {
-		return idlePollDelay
+	floor := idlePollDelay
+	if init > floor {
+		floor = init
+	}
+	if current < floor {
+		return floor
 	}
 	return current
 }
@@ -709,7 +744,8 @@ func shouldSkipIdlePoll(now, lastSend, lastBulkActivity time.Time) bool {
 // on the network using send. It also does polling with empty packets when
 // requested by pollChan or after a timeout.
 func (c *DNSPacketConn) sendLoop(transport net.PacketConn, addr net.Addr) error {
-	pollDelay := initPollDelay
+	initDelay := initPollDelayFor(c.wireConfig)
+	pollDelay := initDelay
 	pollTimer := time.NewTimer(pollDelay)
 	defer pollTimer.Stop()
 	outgoing := c.QueuePacketConn.OutgoingQueue(addr)
@@ -780,7 +816,7 @@ func (c *DNSPacketConn) sendLoop(transport net.PacketConn, addr net.Addr) error 
 			if !pollTimer.Stop() {
 				<-pollTimer.C
 			}
-			pollDelay = pollDelayAfterSend(pollDelay, now.Sub(lastBulkActivity) > idleActivityWindow)
+			pollDelay = pollDelayAfterSendFor(initDelay, pollDelay, now.Sub(lastBulkActivity) > idleActivityWindow)
 		}
 		pollTimer.Reset(pollDelay)
 		lastSend = now

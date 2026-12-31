@@ -511,6 +511,17 @@ var mtuLadderAll = []int{1500, 1400, 1232, 1000, 512}
 // MTU is a cap, not a pin: levels at or below it remain available for
 // no-data/truncation step-down (previously a fixed 1400 could never
 // escape a truncating local resolver).
+// mtuLevelsForConfig returns the MTU ladder for a run. dnsttCompat
+// levels are EDNS downstream caps (1232 = dnstt-server default, then
+// 1000, then 512 for resolvers that truncate/filter large TXT
+// answers); KCP MTU itself stays adaptive from the full-length QNAME.
+func mtuLevelsForConfig(cfg config) []int {
+	if cfg.dnsttCompat {
+		return []int{1232, 1000, 512}
+	}
+	return mtuLevelsFor(cfg.mtu)
+}
+
 func mtuLevelsFor(cfgMTU int) []int {
 	if cfgMTU <= 0 {
 		return append([]int(nil), mtuLevels...)
@@ -789,8 +800,15 @@ func (r *comboRotator) markDeadAndNext(current string, now time.Time) (next stri
 // dead one instead cools down (no polling/battery burn) and probes
 // again later while siblings carry traffic.
 func sessionWorker(ctx context.Context, cfg config, c combo, pool *sessionPool, allowRotate bool) {
+	sessionWorkerAt(ctx, cfg, c, pool, allowRotate, "")
+}
+
+// sessionWorkerAt is sessionWorker with a fixed local listen address
+// (dnsttCompat raw forwarder). Empty listenAddr = ephemeral session port
+// behind the SOCKS balancer, as before.
+func sessionWorkerAt(ctx context.Context, cfg config, c combo, pool *sessionPool, allowRotate bool, listenAddr string) {
 	delay := time.Second
-	levels := mtuLevelsFor(cfg.mtu)
+	levels := mtuLevelsForConfig(cfg)
 	level := rememberedMTULevel(c, levels)
 	rotator := newComboRotator(cfg.recordTypes)
 	stats := pool.statsFor(c)
@@ -798,14 +816,17 @@ func sessionWorker(ctx context.Context, cfg config, c combo, pool *sessionPool, 
 	connectFails := 0 // consecutive no-connect attempts in this MTU cycle
 	for ctx.Err() == nil {
 		mtu := levels[level%len(levels)]
-		port, err := freePort()
-		if err != nil {
-			if !sleepCtx(ctx, delay) {
-				return
+		addr := listenAddr
+		if addr == "" {
+			port, err := freePort()
+			if err != nil {
+				if !sleepCtx(ctx, delay) {
+					return
+				}
+				continue
 			}
-			continue
+			addr = net.JoinHostPort("127.0.0.1", strconv.Itoa(port))
 		}
-		addr := net.JoinHostPort("127.0.0.1", strconv.Itoa(port))
 		stats.recordAttempt(!first)
 		first = false
 		connected, err := attempt(ctx, cfg, c, addr, mtu, nil, false, func(latency time.Duration, tunnel *client.Tunnel) {
@@ -814,6 +835,7 @@ func sessionWorker(ctx context.Context, cfg config, c combo, pool *sessionPool, 
 		pool.remove(c)
 		if err != nil && ctx.Err() == nil {
 			stats.recordError(time.Now())
+			recordAttemptError(c, err)
 		}
 		if ctx.Err() != nil {
 			return

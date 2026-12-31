@@ -39,6 +39,7 @@ import (
 	"github.com/net2share/vaydns/smarttransport"
 	"net"
 	"net/url"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -47,6 +48,7 @@ import (
 
 	"github.com/net2share/vaydns/client"
 	"github.com/net2share/vaydns/dns"
+	log "github.com/sirupsen/logrus"
 )
 
 // Tunnel states reported through Callback.OnState.
@@ -142,6 +144,7 @@ type config struct {
 	smartTransport bool
 	quicTransport  bool
 	smartRecord    string // "txt" (default) or "caa"
+	dnsttCompat    bool   // original dnstt/SlowDNS wire format
 }
 
 // rawConfig mirrors the JSON accepted by Start. Unknown fields are ignored
@@ -163,6 +166,7 @@ type rawConfig struct {
 	SmartTransport        bool     `json:"smartTransport"` // experimental, default off
 	QuicTransport         bool     `json:"quicTransport"`  // experimental, default off
 	SmartRecord           string   `json:"smartRecord"`    // "txt" (default) or "caa"
+	DnsttCompat           bool     `json:"dnsttCompat"`    // provider SlowDNS/dnstt wire format
 }
 
 // parseConfig validates and normalizes the JSON config. It performs no
@@ -293,6 +297,23 @@ func parseConfig(configJSON string) (config, error) {
 	cfg.sharedRps = raw.SharedRPS
 	cfg.smartTransport = raw.SmartTransport
 	cfg.quicTransport = raw.QuicTransport
+	cfg.dnsttCompat = raw.DnsttCompat
+	if cfg.dnsttCompat {
+		// Provider SlowDNS servers speak original dnstt only: one TXT
+		// session, adaptive KCP MTU, no Nitrogen Smart/QUIC or inherited
+		// DNS-profile tuning. This normalization is defensive; the app
+		// also sends exactly these values.
+		cfg.recordTypes = []string{"txt"}
+		cfg.mtu = 0
+		cfg.bufferSizeKB = 0
+		cfg.dnsWorkers = 0
+		cfg.smartTransport = false
+		cfg.quicTransport = false
+		cfg.smartRecord = "txt"
+		if len(cfg.resolvers) > 1 {
+			cfg.resolvers = cfg.resolvers[:1]
+		}
+	}
 	cfg.smartRecord = strings.ToLower(strings.TrimSpace(raw.SmartRecord))
 	if cfg.smartRecord == "" {
 		// Convenience: a profile whose selected records are CAA-only
@@ -651,6 +672,46 @@ func sessionPacing(cfg config, numResolvers, numSessions int) float64 {
 // and tests (per-pipe byte counts). Not part of the gomobile API.
 var lastPool *sessionPool
 
+// lastAttemptErrors keeps the newest failure per combo for the final
+// "no session" aggregate. Combo strings contain record+resolver only.
+var lastAttemptErrors = struct {
+	sync.Mutex
+	byCombo map[string]string
+}{byCombo: map[string]string{}}
+
+func recordAttemptError(c combo, err error) {
+	if err == nil {
+		return
+	}
+	lastAttemptErrors.Lock()
+	lastAttemptErrors.byCombo[c.String()] = err.Error()
+	lastAttemptErrors.Unlock()
+}
+
+func resetAttemptErrors() {
+	lastAttemptErrors.Lock()
+	lastAttemptErrors.byCombo = map[string]string{}
+	lastAttemptErrors.Unlock()
+}
+
+func attemptErrorSummary() string {
+	lastAttemptErrors.Lock()
+	defer lastAttemptErrors.Unlock()
+	if len(lastAttemptErrors.byCombo) == 0 {
+		return ""
+	}
+	keys := make([]string, 0, len(lastAttemptErrors.byCombo))
+	for k := range lastAttemptErrors.byCombo {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	parts := make([]string, 0, len(keys))
+	for _, k := range keys {
+		parts = append(parts, k+": "+lastAttemptErrors.byCombo[k])
+	}
+	return strings.Join(parts, "; ")
+}
+
 // run starts up to maxSessions combinations as simultaneous tunnel
 // sessions behind the SOCKS balancer (see balancer.go). The first live
 // session reports Connected; the message updates as more sessions join.
@@ -728,6 +789,7 @@ func run(ctx context.Context, cfg config, cb Callback, done chan struct{}, gen i
 	}
 	pool := newSessionPool(reportConnected)
 	lastPool = pool
+	resetAttemptErrors()
 	// Refresh the connected message periodically so per-pipe throughput
 	// in the status string reflects current stats, not connect-time zeros.
 	go func() {
@@ -745,16 +807,26 @@ func run(ctx context.Context, cfg config, cb Callback, done chan struct{}, gen i
 		}
 	}()
 
-	bal, err := startBalancer(cfg.socksAddr, pool)
-	if err != nil {
-		report(cb, StateError, fmt.Sprintf("local SOCKS listener: %v", err), "")
-		return
-	}
-	defer bal.close()
+	if cfg.dnsttCompat {
+		// Provider dnstt upstream is a fixed SSH daemon, not a SOCKS
+		// server: the local listener must be the raw stream forwarder
+		// itself. Wrapping it in the SOCKS balancer would deliver the
+		// SOCKS greeting bytes verbatim to sshd. One TXT session only.
+		report(cb, StateConnecting,
+			fmt.Sprintf("Connecting SlowDNS (dnstt) TXT via %s…", combos[0].resolver.label),
+			"txt")
+	} else {
+		bal, err := startBalancer(cfg.socksAddr, pool)
+		if err != nil {
+			report(cb, StateError, fmt.Sprintf("local SOCKS listener: %v", err), "")
+			return
+		}
+		defer bal.close()
 
-	report(cb, StateConnecting,
-		fmt.Sprintf("Connecting %d striped session(s) in parallel (%d record types x %d resolvers)…",
-			len(combos), len(cfg.recordTypes), len(cfg.resolvers)), combos[0].recordType)
+		report(cb, StateConnecting,
+			fmt.Sprintf("Connecting %d striped session(s) in parallel (%d record types x %d resolvers)…",
+				len(combos), len(cfg.recordTypes), len(cfg.resolvers)), combos[0].recordType)
+	}
 
 	runCtx, cancelRun := context.WithCancel(ctx)
 	defer cancelRun()
@@ -782,19 +854,32 @@ func run(ctx context.Context, cfg config, cb Callback, done chan struct{}, gen i
 			if c.workers < 8 {
 				c.workers = 8
 			}
-			sessionWorker(runCtx, scfg, c, pool, len(combos) == 1)
+			if scfg.dnsttCompat {
+				sessionWorkerAt(runCtx, scfg, c, pool, false, scfg.socksAddr)
+			} else {
+				sessionWorker(runCtx, scfg, c, pool, len(combos) == 1)
+			}
 		}(c)
 	}
 
 	// Fail fast if no session establishes at all within a generous window;
 	// after the first session, workers retry forever until Stop.
 	deadline := time.Now().Add(cfg.connectTimeout*4 + 2*time.Second)
+	if cfg.dnsttCompat {
+		// One combo, EDNS ladder 1232->1000->512: allow each level
+		// one attempt window, then fail with diagnostics instead of
+		// silently retrying past the app's connect latch.
+		deadline = time.Now().Add(cfg.connectTimeout*3 + 10*time.Second)
+	}
 	for pool.size() == 0 && ctx.Err() == nil && time.Now().Before(deadline) {
 		time.Sleep(200 * time.Millisecond)
 	}
 	if pool.size() == 0 && ctx.Err() == nil {
-		report(cb, StateError,
-			fmt.Sprintf("No session established (%d combinations tried)", len(combos)), "")
+		msg := fmt.Sprintf("No session established (%d combinations tried)", len(combos))
+		if summary := attemptErrorSummary(); summary != "" {
+			msg += ": " + summary
+		}
+		report(cb, StateError, msg, "")
 		return
 	}
 
@@ -843,6 +928,29 @@ func effectiveSharedRPS(cfg config, numResolvers int) float64 {
 	}
 }
 
+// serverForAttempt builds the tunnel-server config for one combo. The
+// dnsttCompat bit is the whole SlowDNS fix: without it the fork uses
+// its 2-byte ClientID / short-QNAME wire format, which provider
+// dnstt servers reject (observed as forged NXDOMAIN responses).
+func serverForAttempt(cfg config, c combo) (client.TunnelServer, error) {
+	server, err := client.NewTunnelServer(cfg.domain, cfg.publicKey)
+	if err != nil {
+		return client.TunnelServer{}, err
+	}
+	server.RecordType = c.recordType
+	server.RPS = cfg.rps // per-resolver pacing (each transport own limiter)
+	server.DnsttCompat = cfg.dnsttCompat
+	return server, nil
+}
+
+// logAttemptFailure records one combo's failure with forged-response
+// counters. It deliberately omits domain/public key: combo carries only
+// record type + resolver label, safe for locked profiles.
+func logAttemptFailure(cfg config, c combo, mtu int, forged client.ForgedStats, err error) {
+	log.Warnf("dns attempt failed combo=%s dnsttCompat=%v mtu=%d forgedTotal=%d nxdomain=%d servfail=%d other=%d err=%v",
+		c, cfg.dnsttCompat, mtu, forged.Total, forged.NXDOMAIN, forged.SERVFAIL, forged.Other, err)
+}
+
 // attempt runs one combination until the parent context is cancelled, the
 // connect timeout expires before a session is established, or the listener
 // fails. In probe mode (reportConnected=false) it returns as soon as the
@@ -850,6 +958,8 @@ func effectiveSharedRPS(cfg config, numResolvers int) float64 {
 // ListenAndServeContext, which reconnects internally, until Stop cancels ctx.
 func attempt(ctx context.Context, cfg config, c combo, socksAddr string, mtu int, cb Callback, reportConnected bool, onConnected func(latency time.Duration, tunnel *client.Tunnel)) (bool, error) {
 	attemptStart := time.Now()
+	log.Infof("dns attempt start combo=%s dnsttCompat=%v mtu=%d transport=%s",
+		c, cfg.dnsttCompat, mtu, cfg.transport)
 	resolvers := c.resolverList()
 	// UDP workers: run() splits the total in-flight budget
 	// (dnsWorkerBudget) across transports into c.workers. The
@@ -857,6 +967,12 @@ func attempt(ctx context.Context, cfg config, c combo, socksAddr string, mtu int
 	workers := dnsWorkerBudget(cfg) / len(resolvers)
 	if c.workers > 0 {
 		workers = c.workers
+	}
+	if cfg.dnsttCompat && workers > 32 {
+		// dnstt-client is a single-session client; Nitrogen's 100-worker
+		// query flood can trip provider/resolver rate limits. 32 keeps
+		// enough polls in flight without changing the wire protocol.
+		workers = 32
 	}
 	if workers < 8 {
 		workers = 8
@@ -872,12 +988,15 @@ func attempt(ctx context.Context, cfg config, c combo, socksAddr string, mtu int
 	if err != nil {
 		return false, err
 	}
-	server, err := client.NewTunnelServer(cfg.domain, cfg.publicKey)
+	if cfg.dnsttCompat {
+		// dnstt-server may hold a poll answer ~1s waiting for downstream
+		// data; the 500ms Nitrogen per-query deadline would discard it.
+		resolver.UDPTimeout = 2 * time.Second
+	}
+	server, err := serverForAttempt(cfg, c)
 	if err != nil {
 		return false, err
 	}
-	server.RecordType = c.recordType
-	server.RPS = cfg.rps // per-resolver pacing (each transport own limiter)
 
 	tunnel, err := client.NewTunnel(resolver, server)
 	if err != nil {
@@ -892,15 +1011,23 @@ func attempt(ctx context.Context, cfg config, c combo, socksAddr string, mtu int
 	}
 	tunnel.HandshakeTimeout = cfg.connectTimeout
 	tunnel.SharedRPS = effectiveSharedRPS(cfg, len(resolvers))
+	if cfg.dnsttCompat && cfg.sharedRps == 0 && cfg.rps == 0 {
+		// Provider dnstt path: gentler pacing than Nitrogen's carrier-
+		// tuned 1000 qps. Explicit rps/sharedRps still wins above.
+		tunnel.SharedRPS = 250
+	}
 	if len(resolvers) > 1 {
 		// Cross-resolver reordering makes fast-resend=2 retransmit
 		// spuriously; 4 measured better bytes/query when striped.
 		tunnel.KCPFastResend = 4
 	}
-	// Throughput tuning: bigger windows/queues so downstream is not
-	// window-limited on high-RTT resolver paths.
-	tunnel.PacketQueueSize = 2048
-	tunnel.KCPWindowSize = 1024
+	if !cfg.dnsttCompat {
+		// Throughput tuning: bigger windows/queues so downstream is not
+		// window-limited on high-RTT resolver paths. Compat keeps the
+		// upstream-sized queues/windows provider servers expect.
+		tunnel.PacketQueueSize = 2048
+		tunnel.KCPWindowSize = 1024
+	}
 	if cfg.bufferSizeKB > 0 {
 		tunnel.BufferSize = cfg.bufferSizeKB * 1024
 		// Scale KCP window with buffer (segments ~1KB): bigger buffer
@@ -913,7 +1040,15 @@ func attempt(ctx context.Context, cfg config, c combo, socksAddr string, mtu int
 			tunnel.PacketQueueSize = 2 * w
 		}
 	}
-	if mtu > 0 {
+	if cfg.dnsttCompat {
+		// EDNS downstream cap ladder 1232 -> 1000 -> 512 (mtu is the
+		// level); KCP MTU stays adaptive from the full-length QNAME,
+		// so no MaxMTU cap here.
+		tunnel.EDNSSize = mtu
+		if tunnel.EDNSSize <= 0 {
+			tunnel.EDNSSize = 1232
+		}
+	} else if mtu > 0 {
 		// Cap downstream DNS response size (EDNS) and KCP packet size so
 		// restrictive resolvers (512/1000/1400 limits) still pass traffic.
 		tunnel.EDNSSize = mtu
@@ -927,8 +1062,13 @@ func attempt(ctx context.Context, cfg config, c combo, socksAddr string, mtu int
 	// backoff, so an idle tunnel emitted ~7 qps/transport and never let
 	// the radio/CPU sleep; 5s is still far inside NAT/middlebox UDP
 	// timeouts), generous idle timeout.
-	tunnel.KeepAlive = 5 * time.Second
-	tunnel.IdleTimeout = 60 * time.Second
+	if cfg.dnsttCompat {
+		tunnel.KeepAlive = client.DnsttKeepAlive
+		tunnel.IdleTimeout = client.DnsttIdleTimeout
+	} else {
+		tunnel.KeepAlive = 5 * time.Second
+		tunnel.IdleTimeout = 60 * time.Second
+	}
 
 	attemptCtx, cancelAttempt := context.WithCancel(ctx)
 	defer cancelAttempt()
@@ -963,6 +1103,37 @@ func attempt(ctx context.Context, cfg config, c combo, socksAddr string, mtu int
 		}
 	})
 	defer timer.Stop()
+
+	if cfg.dnsttCompat {
+		// Fast-fail a wrong NS domain / non-TXT path: a flood of
+		// NXDOMAIN with no session means the authoritative server
+		// is rejecting our names; step the EDNS ladder / surface
+		// diagnostics instead of burning the whole attempt window.
+		go func() {
+			tick := time.NewTicker(time.Second)
+			defer tick.Stop()
+			for {
+				select {
+				case <-attemptCtx.Done():
+					return
+				case <-connected:
+					return
+				case <-tick.C:
+					if time.Since(attemptStart) < 4*time.Second {
+						continue
+					}
+					forged := tunnel.ForgedStats()
+					if forged.Total >= 30 &&
+						forged.NXDOMAIN*5 >= forged.Total*4 {
+						log.Warnf("dns attempt abort combo=%s stage=nxdomain-flood forgedTotal=%d nxdomain=%d",
+							c, forged.Total, forged.NXDOMAIN)
+						cancelAttempt()
+						return
+					}
+				}
+			}
+		}()
+	}
 
 	// No-data watchdog: a local resolver can pass the handshake's
 	// small packets yet truncate/filter bulk downstream, leaving a
@@ -1004,6 +1175,10 @@ func attempt(ctx context.Context, cfg config, c combo, socksAddr string, mtu int
 	}
 
 	err = tunnel.ListenAndServeContext(attemptCtx, socksAddr)
+	if err != nil && ctx.Err() == nil {
+		forged := tunnel.ForgedStats()
+		logAttemptFailure(cfg, c, mtu, forged, err)
+	}
 	if reason, ok := stepDownReason.Load().(string); ok && reason != "" && ctx.Err() == nil {
 		return true, fmt.Errorf("%s MTU%d: %w (%s)", c, mtu, errMTUStepDown, reason)
 	}

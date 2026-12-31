@@ -133,6 +133,19 @@ type ForgedStats struct {
 	Other    uint64
 }
 
+// Snapshot returns the counters atomically enough for diagnostics.
+func (s *ForgedStats) Snapshot() ForgedStats {
+	if s == nil {
+		return ForgedStats{}
+	}
+	return ForgedStats{
+		Total:    atomic.LoadUint64(&s.Total),
+		SERVFAIL: atomic.LoadUint64(&s.SERVFAIL),
+		NXDOMAIN: atomic.LoadUint64(&s.NXDOMAIN),
+		Other:    atomic.LoadUint64(&s.Other),
+	}
+}
+
 // Record increments the appropriate counter for the given RCODE and logs
 // a summary at INFO level at milestone counts. Non-milestone forged
 // responses are silently counted.

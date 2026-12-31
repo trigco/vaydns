@@ -293,6 +293,27 @@ func (t *Tunnel) kcpRemoteAddr() net.Addr {
 	return t.remoteAddr
 }
 
+// ForgedStats aggregates forged/error DNS response counters across
+// transports (NXDOMAIN/SERVFAIL/...). Safe during reconnects; zero when
+// no transport has started. Used for per-attempt diagnostics.
+func (t *Tunnel) ForgedStats() ForgedStats {
+	t.transportMu.Lock()
+	layers := append([]transportLayer(nil), t.transports...)
+	t.transportMu.Unlock()
+	var out ForgedStats
+	for _, l := range layers {
+		if l.forgedStats == nil {
+			continue
+		}
+		s := l.forgedStats.Snapshot()
+		out.Total += s.Total
+		out.SERVFAIL += s.SERVFAIL
+		out.NXDOMAIN += s.NXDOMAIN
+		out.Other += s.Other
+	}
+	return out
+}
+
 // TransportStats returns per-transport striping stats, or nil when not
 // striped / not connected. Safe during reconnects.
 func (t *Tunnel) TransportStats() []TransportStat {

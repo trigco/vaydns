@@ -1,0 +1,697 @@
+package mobile
+
+// Trimmed Xray-core client embedded in the same gomobile AAR / Go runtime
+// as the VayDNS engine (one libgojni.so). Only client-side features are
+// registered: no commander/API, metrics, observatory, reverse, FakeDNS,
+// TOML/YAML loaders, or inbound VLESS/VMess servers. This keeps the APK
+// delta as small as a full Xray client allows while covering
+// VLESS/VMess/Trojan/Shadowsocks(+2022)/WireGuard/Hysteria outbounds over
+// TCP/WS/gRPC/XHTTP(splitHTTP)/HTTPUpgrade/mKCP/TLS/Reality/UDP.
+//
+// GENERATED CONFIG ONLY (Option A): StartXray takes a structured
+// profile (fields below), never a raw Xray JSON config. Raw keys
+// (inbounds/outbounds/routing/dns/log/stats/policy/api/...) and unknown
+// fields are rejected, so a pasted/panel config cannot smuggle in extra
+// inbounds, verbose logging (Xray logs print host/UUID/password),
+// dialerProxy chains to arbitrary hosts, or allowInsecure. The config
+// is generated here: SOCKS inbound on AppSocksAddr (127.0.0.1:1080, see
+// ports.go), one "proxy" outbound, warning log, stats+policy counters.
+//
+// TLS verification: allowInsecure is never emitted (upstream removed it
+// 2026-06-01; it now hard-errors). A legacy profile carrying
+// allowInsecure:true is translated: pinnedPeerCertSha256 /
+// verifyPeerCertByName are honoured as given; if neither is set,
+// verifyPeerCertByName falls back to serverName/host/address so a
+// valid cert for that name still verifies against system roots, while
+// a self-signed cert fails unless its SHA-256 pin is supplied.
+//
+// Combo: profile.combo + comboVia:"predialer" (default) installs the
+// combo pre-dialer (combo.go) via UseAlternativeSystemDialer for the
+// life of the instance; comboVia:"relay" instead starts the combo
+// relay on ComboRelayAddr (127.0.0.1:1082) and generates a chained
+// SOCKS outbound + sockopt.dialerProxy. Xray-over-DNS is the same
+// shape with the DNS engine owning a distinct local SOCKS — not raw
+// JSON either; it needs its own generated profile field when wired.
+//
+// Profile JSON fields (all optional except as validated):
+//
+//	protocol   vless|vmess|trojan|shadowsocks|hysteria|freedom
+//	address, port
+//	id         vless/vmess UUID
+//	password   trojan/shadowsocks
+//	method     shadowsocks cipher (incl. 2022-blake3-*)
+//	flow, encryption        vless
+//	cipher                  vmess security (auto|aes-128-gcm|chacha20-poly1305|none|zero)
+//	auth                    hysteria2 auth
+//	transport  tcp|ws|grpc|xhttp|httpupgrade|kcp|hysteria (default tcp;
+//	           hysteria protocol forces hysteria)
+//	security   none|tls|reality (default: tls for trojan/hysteria, else none)
+//	serverName, host, path, serviceName, mode (xhttp), alpn (comma list),
+//	fingerprint, publicKey, shortId, spiderX (reality)
+//	pinnedPeerCertSha256, verifyPeerCertByName, allowInsecure (legacy)
+//	combo      comboConfig object (combo.go); comboVia predialer|relay
+//	socksPort  app SOCKS port override (tests); default AppSocksPort
+
+import (
+	"bytes"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net"
+	"strings"
+	"sync"
+	"syscall"
+
+	xcore "github.com/xtls/xray-core/core"
+	"github.com/xtls/xray-core/features/stats"
+	"github.com/xtls/xray-core/infra/conf"
+	"github.com/xtls/xray-core/transport/internet"
+
+	// Mandatory features.
+	_ "github.com/xtls/xray-core/app/dispatcher"
+	_ "github.com/xtls/xray-core/app/proxyman/inbound"
+	_ "github.com/xtls/xray-core/app/proxyman/outbound"
+
+	// Optional features actually used by client configs.
+	_ "github.com/xtls/xray-core/app/dns"
+	_ "github.com/xtls/xray-core/app/log"
+	_ "github.com/xtls/xray-core/app/policy"
+	_ "github.com/xtls/xray-core/app/router"
+	_ "github.com/xtls/xray-core/app/stats"
+	_ "github.com/xtls/xray-core/transport/internet/tagged/taggedimpl"
+
+	// Client proxies (outbound) + local inbounds.
+	_ "github.com/xtls/xray-core/proxy/blackhole"
+	_ "github.com/xtls/xray-core/proxy/dns"
+	_ "github.com/xtls/xray-core/proxy/freedom"
+	_ "github.com/xtls/xray-core/proxy/http"
+	_ "github.com/xtls/xray-core/proxy/hysteria"
+	_ "github.com/xtls/xray-core/proxy/loopback"
+	_ "github.com/xtls/xray-core/proxy/shadowsocks"
+	_ "github.com/xtls/xray-core/proxy/shadowsocks_2022"
+	_ "github.com/xtls/xray-core/proxy/socks"
+	_ "github.com/xtls/xray-core/proxy/trojan"
+	_ "github.com/xtls/xray-core/proxy/vless/outbound"
+	_ "github.com/xtls/xray-core/proxy/vmess/outbound"
+	_ "github.com/xtls/xray-core/proxy/wireguard"
+
+	// Transports.
+	_ "github.com/xtls/xray-core/transport/internet/grpc"
+	_ "github.com/xtls/xray-core/transport/internet/headers/http"
+	_ "github.com/xtls/xray-core/transport/internet/headers/noop"
+	_ "github.com/xtls/xray-core/transport/internet/httpupgrade"
+	_ "github.com/xtls/xray-core/transport/internet/hysteria"
+	_ "github.com/xtls/xray-core/transport/internet/kcp"
+	_ "github.com/xtls/xray-core/transport/internet/reality"
+	_ "github.com/xtls/xray-core/transport/internet/splithttp"
+	_ "github.com/xtls/xray-core/transport/internet/tcp"
+	_ "github.com/xtls/xray-core/transport/internet/tls"
+	_ "github.com/xtls/xray-core/transport/internet/udp"
+	_ "github.com/xtls/xray-core/transport/internet/websocket"
+)
+
+// ProtectCallback lets Android VpnService.protect(fd) run on every socket
+// the Go engines dial (Xray outbounds, WireGuard UDP, combo dialer), so
+// engine traffic never loops into our own TUN. Set once from Kotlin.
+type ProtectCallback interface {
+	Protect(fd int) bool
+}
+
+var (
+	protectMu         sync.RWMutex
+	protectCb         ProtectCallback
+	protectRegistered bool // dialer controller registered on default dialer
+)
+
+// SetProtectCallback registers the VpnService.protect bridge. Safe to call
+// repeatedly; the latest callback wins. Registration of Xray's dialer
+// controller only works while the default system dialer is installed
+// (not during a combo pre-dialer run), so it is retried on every call
+// until it succeeds; the pre-dialer and WireGuard bind protect sockets
+// themselves regardless (combo.go, wireguard.go). A new callback also
+// invalidates any WireGuard protect done for the previous VpnService.
+func SetProtectCallback(cb ProtectCallback) {
+	protectMu.Lock()
+	protectCb = cb
+	registered := protectRegistered
+	protectMu.Unlock()
+	if !registered {
+		if err := internet.RegisterDialerController(func(network, address string, c syscall.RawConn) error {
+			return protectRawConn(c)
+		}); err == nil {
+			protectMu.Lock()
+			protectRegistered = true
+			protectMu.Unlock()
+		}
+	}
+	wgProtectInvalidate()
+}
+
+func currentProtectCallback() ProtectCallback {
+	protectMu.RLock()
+	defer protectMu.RUnlock()
+	return protectCb
+}
+
+func protectRawConn(c syscall.RawConn) error {
+	cb := currentProtectCallback()
+	if cb == nil {
+		return nil
+	}
+	var err error
+	_ = c.Control(func(fd uintptr) {
+		if !cb.Protect(int(fd)) {
+			err = errors.New("vpn protect failed")
+		}
+	})
+	return err
+}
+
+var (
+	xrayMu       sync.Mutex
+	xrayInstance *xcore.Instance
+	xrayRelay    bool // combo relay started by StartXray (stop with it)
+)
+
+// XrayVersion returns the embedded Xray-core version (shown in Settings,
+// checked by the update pipeline against the latest upstream release).
+// Pinned in go.mod (v1.260327.0); .github/workflows/xray-update.yml
+// opens a weekly PR for newer releases and never auto-merges.
+func XrayVersion() string {
+	return xcore.Version()
+}
+
+// xrayProfile is the structured, generated-config-only input.
+type xrayProfile struct {
+	Protocol   string `json:"protocol"`
+	Address    string `json:"address"`
+	Port       int    `json:"port"`
+	ID         string `json:"id"`
+	Password   string `json:"password"`
+	Method     string `json:"method"`
+	Flow       string `json:"flow"`
+	Encryption string `json:"encryption"`
+	Cipher     string `json:"cipher"`
+	Auth       string `json:"auth"`
+
+	Transport   string `json:"transport"`
+	Security    string `json:"security"`
+	ServerName  string `json:"serverName"`
+	Host        string `json:"host"`
+	Path        string `json:"path"`
+	ServiceName string `json:"serviceName"`
+	Mode        string `json:"mode"`
+	ALPN        string `json:"alpn"`
+	Fingerprint string `json:"fingerprint"`
+	PublicKey   string `json:"publicKey"`
+	ShortID     string `json:"shortId"`
+	SpiderX     string `json:"spiderX"`
+
+	PinnedPeerCertSha256 string `json:"pinnedPeerCertSha256"`
+	VerifyPeerCertByName string `json:"verifyPeerCertByName"`
+	AllowInsecure        bool   `json:"allowInsecure"` // legacy; translated, never emitted
+
+	Combo     *comboConfig `json:"combo"`
+	ComboVia  string       `json:"comboVia"` // predialer (default) | relay
+	SocksPort int          `json:"socksPort"`
+}
+
+// rawXrayKeys are top-level raw-config keys that must never pass through.
+var rawXrayKeys = []string{
+	"inbounds", "outbounds", "routing", "dns", "log", "stats", "policy",
+	"api", "metrics", "observatory", "burstObservatory", "reverse",
+	"fakedns", "fakeDns", "streamSettings", "settings",
+	"sockopt", "dialerProxy",
+}
+
+func parseXrayProfile(profileJSON string) (*xrayProfile, error) {
+	var raw map[string]json.RawMessage
+	if err := json.Unmarshal([]byte(profileJSON), &raw); err != nil {
+		return nil, fmt.Errorf("xray profile json: %w", err)
+	}
+	for _, k := range rawXrayKeys {
+		if _, ok := raw[k]; ok {
+			return nil, fmt.Errorf("xray raw config not accepted (%q): pass a structured profile, config is generated", k)
+		}
+	}
+	var p xrayProfile
+	dec := json.NewDecoder(bytes.NewReader([]byte(profileJSON)))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&p); err != nil {
+		return nil, fmt.Errorf("xray profile: %w", err)
+	}
+	if err := p.validate(); err != nil {
+		return nil, err
+	}
+	return &p, nil
+}
+
+func (p *xrayProfile) validate() error {
+	p.Protocol = strings.ToLower(strings.TrimSpace(p.Protocol))
+	p.Transport = strings.ToLower(strings.TrimSpace(p.Transport))
+	p.Security = strings.ToLower(strings.TrimSpace(p.Security))
+	p.ComboVia = strings.ToLower(strings.TrimSpace(p.ComboVia))
+	switch p.Protocol {
+	case "vless", "vmess", "trojan", "shadowsocks", "hysteria", "freedom":
+	default:
+		return fmt.Errorf("xray protocol %q not supported", p.Protocol)
+	}
+	if p.Protocol != "freedom" {
+		if p.Address == "" || p.Port < 1 || p.Port > 65535 {
+			return errors.New("xray address/port required")
+		}
+	}
+	switch p.Protocol {
+	case "vless", "vmess":
+		if p.ID == "" {
+			return fmt.Errorf("xray %s id required", p.Protocol)
+		}
+	case "trojan":
+		if p.Password == "" {
+			return errors.New("xray trojan password required")
+		}
+	case "shadowsocks":
+		if p.Password == "" || p.Method == "" {
+			return errors.New("xray shadowsocks method/password required")
+		}
+	}
+	if p.Transport == "" {
+		p.Transport = "tcp"
+	}
+	if p.Protocol == "hysteria" {
+		p.Transport = "hysteria"
+	}
+	switch p.Transport {
+	case "tcp", "ws", "grpc", "xhttp", "splithttp", "httpupgrade", "kcp", "hysteria":
+	default:
+		return fmt.Errorf("xray transport %q not supported", p.Transport)
+	}
+	if p.Security == "" {
+		if p.Protocol == "trojan" || p.Protocol == "hysteria" {
+			p.Security = "tls"
+		} else {
+			p.Security = "none"
+		}
+	}
+	switch p.Security {
+	case "none", "tls", "reality":
+	default:
+		return fmt.Errorf("xray security %q not supported", p.Security)
+	}
+	if p.Security == "reality" && p.PublicKey == "" {
+		return errors.New("xray reality publicKey required")
+	}
+	if err := validateCertPin(p.PinnedPeerCertSha256); err != nil {
+		return err
+	}
+	if p.Combo != nil {
+		if err := p.Combo.validate(); err != nil {
+			return err
+		}
+		if p.ComboVia == "" {
+			p.ComboVia = "predialer"
+		}
+		if p.ComboVia != "predialer" && p.ComboVia != "relay" {
+			return fmt.Errorf("xray comboVia %q not supported", p.ComboVia)
+		}
+		if p.Transport == "hysteria" || p.Transport == "kcp" {
+			return errors.New("xray combo requires a TCP transport")
+		}
+	}
+	if p.SocksPort != 0 && (p.SocksPort < 1 || p.SocksPort > 65535) {
+		return fmt.Errorf("xray socksPort %d invalid", p.SocksPort)
+	}
+	if p.SocksPort == ComboRelayPort {
+		return fmt.Errorf("xray socksPort must not collide with combo relay %d", ComboRelayPort)
+	}
+	return nil
+}
+
+// validateCertPin accepts comma-separated SHA-256 hex (colons allowed,
+// OpenSSL style), matching upstream pinnedPeerCertSha256 parsing.
+func validateCertPin(pin string) error {
+	if strings.TrimSpace(pin) == "" {
+		return nil
+	}
+	for _, v := range strings.Split(pin, ",") {
+		v = strings.TrimSpace(strings.ReplaceAll(v, ":", ""))
+		if v == "" {
+			continue
+		}
+		b, err := hex.DecodeString(v)
+		if err != nil || len(b) != 32 {
+			return errors.New("xray pinnedPeerCertSha256 must be SHA-256 hex (64 chars, comma-separated for multiple)")
+		}
+	}
+	return nil
+}
+
+// tlsSettings builds generated tlsSettings. allowInsecure is translated
+// to pinnedPeerCertSha256/verifyPeerCertByName and never emitted.
+func (p *xrayProfile) tlsSettings() map[string]any {
+	sni := p.ServerName
+	if sni == "" {
+		sni = p.Host
+	}
+	ts := map[string]any{}
+	if sni != "" {
+		ts["serverName"] = sni
+	}
+	if p.ALPN != "" {
+		var alpn []string
+		for _, a := range strings.Split(p.ALPN, ",") {
+			if a = strings.TrimSpace(a); a != "" {
+				alpn = append(alpn, a)
+			}
+		}
+		if len(alpn) > 0 {
+			ts["alpn"] = alpn
+		}
+	}
+	if p.Fingerprint != "" {
+		ts["fingerprint"] = p.Fingerprint
+	}
+	if p.PinnedPeerCertSha256 != "" {
+		ts["pinnedPeerCertSha256"] = p.PinnedPeerCertSha256
+	}
+	vcn := p.VerifyPeerCertByName
+	if vcn == "" && p.AllowInsecure && p.PinnedPeerCertSha256 == "" {
+		// Legacy allowInsecure: verify against roots for the name the
+		// cert is expected to carry instead of skipping verification.
+		vcn = sni
+		if vcn == "" && net.ParseIP(p.Address) == nil {
+			vcn = p.Address
+		}
+	}
+	if vcn != "" {
+		ts["verifyPeerCertByName"] = vcn
+	}
+	return ts
+}
+
+// buildXrayConfig generates the full Xray config for a validated
+// profile. It is the only config StartXray will run.
+func buildXrayConfig(p *xrayProfile) (map[string]any, error) {
+	socksPort := p.SocksPort
+	if socksPort == 0 {
+		socksPort = AppSocksPort
+	}
+	settings := map[string]any{}
+	switch p.Protocol {
+	case "freedom":
+		// no settings
+	case "vless":
+		settings["address"] = p.Address
+		settings["port"] = p.Port
+		settings["id"] = p.ID
+		if p.Flow != "" {
+			settings["flow"] = p.Flow
+		}
+		enc := p.Encryption
+		if enc == "" {
+			enc = "none"
+		}
+		settings["encryption"] = enc
+	case "vmess":
+		settings["address"] = p.Address
+		settings["port"] = p.Port
+		settings["id"] = p.ID
+		cipher := p.Cipher
+		if cipher == "" {
+			cipher = "auto"
+		}
+		settings["security"] = cipher
+	case "trojan":
+		settings["address"] = p.Address
+		settings["port"] = p.Port
+		settings["password"] = p.Password
+	case "shadowsocks":
+		settings["address"] = p.Address
+		settings["port"] = p.Port
+		settings["method"] = p.Method
+		settings["password"] = p.Password
+	case "hysteria":
+		settings["version"] = 2
+		settings["address"] = p.Address
+		settings["port"] = p.Port
+	}
+
+	stream := map[string]any{}
+	network := p.Transport
+	if network == "xhttp" {
+		network = "splithttp"
+	}
+	if p.Protocol != "freedom" {
+		stream["network"] = network
+		switch p.Transport {
+		case "ws":
+			ws := map[string]any{}
+			if p.Host != "" {
+				ws["host"] = p.Host
+			}
+			if p.Path != "" {
+				ws["path"] = p.Path
+			}
+			stream["wsSettings"] = ws
+		case "httpupgrade":
+			hu := map[string]any{}
+			if p.Host != "" {
+				hu["host"] = p.Host
+			}
+			if p.Path != "" {
+				hu["path"] = p.Path
+			}
+			stream["httpupgradeSettings"] = hu
+		case "grpc":
+			grpc := map[string]any{}
+			if p.ServiceName != "" {
+				grpc["serviceName"] = p.ServiceName
+			}
+			if p.Host != "" {
+				grpc["authority"] = p.Host
+			}
+			stream["grpcSettings"] = grpc
+		case "xhttp", "splithttp":
+			xh := map[string]any{}
+			if p.Host != "" {
+				xh["host"] = p.Host
+			}
+			if p.Path != "" {
+				xh["path"] = p.Path
+			}
+			if p.Mode != "" {
+				xh["mode"] = p.Mode
+			}
+			stream["xhttpSettings"] = xh
+		case "hysteria":
+			hs := map[string]any{"version": 2}
+			if p.Auth != "" {
+				hs["auth"] = p.Auth
+			}
+			stream["hysteriaSettings"] = hs
+		}
+		switch p.Security {
+		case "tls":
+			stream["security"] = "tls"
+			stream["tlsSettings"] = p.tlsSettings()
+		case "reality":
+			stream["security"] = "reality"
+			rs := map[string]any{
+				"publicKey":   p.PublicKey,
+				"fingerprint": p.Fingerprint,
+			}
+			if rs["fingerprint"] == "" {
+				rs["fingerprint"] = "chrome"
+			}
+			sni := p.ServerName
+			if sni == "" {
+				sni = p.Host
+			}
+			if sni != "" {
+				rs["serverName"] = sni
+			}
+			if p.ShortID != "" {
+				rs["shortId"] = p.ShortID
+			}
+			if p.SpiderX != "" {
+				rs["spiderX"] = p.SpiderX
+			}
+			stream["realitySettings"] = rs
+		}
+	}
+
+	proxy := map[string]any{
+		"tag":      "proxy",
+		"protocol": p.Protocol,
+		"settings": settings,
+	}
+	if len(stream) > 0 {
+		proxy["streamSettings"] = stream
+	}
+	outbounds := []any{proxy}
+
+	if p.Combo != nil && p.ComboVia == "relay" {
+		// Relay mode only: chain through combo relay SOCKS on
+		// ComboRelayAddr. Pre-dialer mode generates no chain at all.
+		stream["sockopt"] = map[string]any{"dialerProxy": "combo-relay"}
+		proxy["streamSettings"] = stream
+		outbounds = append(outbounds, map[string]any{
+			"tag":      "combo-relay",
+			"protocol": "socks",
+			"settings": map[string]any{
+				"address": "127.0.0.1",
+				"port":    ComboRelayPort,
+			},
+		})
+	}
+
+	return map[string]any{
+		// Never verbose: Xray logs print host/UUID/password.
+		"log":   map[string]any{"loglevel": "warning"},
+		"stats": map[string]any{},
+		"policy": map[string]any{
+			"system": map[string]any{
+				"statsOutboundUplink":   true,
+				"statsOutboundDownlink": true,
+			},
+		},
+		"inbounds": []any{
+			map[string]any{
+				"tag":      "socks-in",
+				"listen":   "127.0.0.1",
+				"port":     socksPort,
+				"protocol": "socks",
+				"settings": map[string]any{"udp": true, "auth": "noauth"},
+			},
+		},
+		"outbounds": outbounds,
+	}, nil
+}
+
+// StartXray starts the embedded Xray client from a structured profile
+// JSON (see file header); the Xray config is generated, raw JSON
+// passthrough is rejected. Any previous instance is closed first. The
+// generated SOCKS inbound is AppSocksAddr (127.0.0.1:1080); StartTun
+// then forwards TUN traffic through it exactly like the DNS engine.
+func StartXray(profileJSON string, cb Callback) error {
+	p, err := parseXrayProfile(profileJSON)
+	if err != nil {
+		return err
+	}
+	gen, err := buildXrayConfig(p)
+	if err != nil {
+		return err
+	}
+	genJSON, err := json.Marshal(gen)
+	if err != nil {
+		return err
+	}
+	var cfg conf.Config
+	if err := json.Unmarshal(genJSON, &cfg); err != nil {
+		return fmt.Errorf("xray generated config: %w", err)
+	}
+	built, err := cfg.Build()
+	if err != nil {
+		return fmt.Errorf("xray config build: %w", err)
+	}
+
+	xrayMu.Lock()
+	defer xrayMu.Unlock()
+	stopXrayLocked()
+
+	// Install combo routing before the instance can dial. Pre-dialer
+	// mode also covers plain profiles (cfg nil = protected
+	// pass-through) so protect never depends on whether Xray's
+	// dialer controller happened to register on the default dialer.
+	var pre *comboPreDialer
+	if p.Combo != nil && p.ComboVia == "relay" {
+		comboJSON, _ := json.Marshal(p.Combo)
+		if err := StartComboDialer(string(comboJSON)); err != nil {
+			return err
+		}
+		xrayRelay = true
+		pre = &comboPreDialer{} // relay dial is loopback; still protect others
+	} else if p.Combo != nil {
+		pre = &comboPreDialer{cfg: p.Combo, matchHost: p.Address, matchPort: p.Port}
+	} else {
+		pre = &comboPreDialer{}
+	}
+	internet.UseAlternativeSystemDialer(pre)
+
+	inst, err := xcore.New(built)
+	if err != nil {
+		internet.UseAlternativeSystemDialer(&comboPreDialer{})
+		stopComboRelayLocked()
+		return fmt.Errorf("xray new: %w", err)
+	}
+	if err := inst.Start(); err != nil {
+		_ = inst.Close()
+		internet.UseAlternativeSystemDialer(&comboPreDialer{})
+		stopComboRelayLocked()
+		return fmt.Errorf("xray start: %w", err)
+	}
+	xrayInstance = inst
+	if cb != nil {
+		cb.OnState(StateConnected, "xray "+xcore.Version(), "")
+	}
+	return nil
+}
+
+// StopXray closes the embedded Xray client and stops a combo relay
+// StartXray started. The system dialer is reset to a plain protected
+// pass-through, NOT nil: UseAlternativeSystemDialer(nil) installs a
+// fresh DefaultSystemDialer and would drop any dialer controller
+// registered for VpnService.protect.
+func StopXray() {
+	xrayMu.Lock()
+	defer xrayMu.Unlock()
+	stopXrayLocked()
+}
+
+func stopXrayLocked() {
+	if xrayInstance != nil {
+		_ = xrayInstance.Close()
+		xrayInstance = nil
+	}
+	internet.UseAlternativeSystemDialer(&comboPreDialer{})
+	stopComboRelayLocked()
+}
+
+func stopComboRelayLocked() {
+	if xrayRelay {
+		StopComboDialer()
+		xrayRelay = false
+	}
+}
+
+// IsXrayRunning reports whether the Xray client is up.
+func IsXrayRunning() bool {
+	xrayMu.Lock()
+	defer xrayMu.Unlock()
+	return xrayInstance != nil
+}
+
+// XrayByteTotals returns "down,up" cumulative bytes for the main outbound
+// (tag "proxy", as generated; chain/combo outbounds excluded),
+// or "" when not running.
+func XrayByteTotals() string {
+	xrayMu.Lock()
+	inst := xrayInstance
+	xrayMu.Unlock()
+	if inst == nil {
+		return ""
+	}
+	mgr, ok := inst.GetFeature(stats.ManagerType()).(stats.Manager)
+	if !ok || mgr == nil {
+		return ""
+	}
+	var down, up int64
+	if c := mgr.GetCounter("outbound>>>proxy>>>traffic>>>downlink"); c != nil {
+		down = c.Value()
+	}
+	if c := mgr.GetCounter("outbound>>>proxy>>>traffic>>>uplink"); c != nil {
+		up = c.Value()
+	}
+	return fmt.Sprintf("%d,%d", down, up)
+}

@@ -197,16 +197,19 @@ func (d *comboPreDialer) Dial(ctx context.Context, src xnet.Address, dest xnet.D
 // by buildXrayConfig, so they are intentionally not honoured here.
 func directProtectedDial(ctx context.Context, dest xnet.Destination) (net.Conn, error) {
 	if dest.Network == xnet.Network_UDP {
-		lc := net.ListenConfig{Control: protectControl}
-		destAddr, err := net.ResolveUDPAddr("udp", net.JoinHostPort(dest.Address.String(), dest.Port.String()))
-		if err != nil {
-			return nil, err
+		// Connected UDP socket, family-matched: an
+		// unconnected dual-stack PacketConn sendto an IPv4
+		// peer is EPERM on some kernels/sandboxes (seen
+		// loopback), and connected also filters replies to
+		// the intended peer. Xray's UDP writer/reader only
+		// need Write/Read on the conn.
+		network := "udp6"
+		if ip := dest.Address.IP(); ip != nil && ip.To4() != nil {
+			network = "udp4"
 		}
-		pc, err := lc.ListenPacket(ctx, "udp", ":0")
-		if err != nil {
-			return nil, err
-		}
-		return &internet.PacketConnWrapper{PacketConn: pc, Dest: destAddr}, nil
+		d := &net.Dialer{Timeout: 16 * time.Second, Control: protectControl}
+		return d.DialContext(ctx, network,
+			net.JoinHostPort(dest.Address.String(), dest.Port.String()))
 	}
 	d := &net.Dialer{
 		Timeout: 16 * time.Second,

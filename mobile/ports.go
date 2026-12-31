@@ -21,6 +21,10 @@ package mobile
 //	                                 dialer instead and opens NO relay
 //	                                 listener at all.
 //
+// TUN DNS needs no port here: Xray profiles route inbound :53 to a
+// generated dns outbound whose client queries DNS-over-TCP through
+// the proxy outbound (xray.go) — no local DNS listener at all.
+//
 // 1081 is deliberately not a local listener: it is the bond server port
 // on the VPS, reached through a DNS session's SOCKS upstream (bond.go).
 const (

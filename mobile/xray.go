@@ -51,6 +51,21 @@ package mobile
 //	pinnedPeerCertSha256, verifyPeerCertByName, allowInsecure (legacy)
 //	combo      comboConfig object (combo.go); comboVia predialer|relay
 //	socksPort  app SOCKS port override (tests); default AppSocksPort
+//	dnsServer, dnsPort  resolver for TUN DNS (default 8.8.8.8:53)
+//
+// DNS (v0.8.69 zero-data fix): the TUN hands apps a resolver IP
+// (8.8.8.8), tun2socks turns that into SOCKS UDP/TCP to :53, and
+// a VLESS/WS-class outbound often cannot carry UDP at all (XUDP
+// needs server support; CDN-fronted WS has none) — connected in
+// <1s, DOWN 0 B/s, because no app can resolve a name. The
+// generated config therefore routes inbound :53 to a dns
+// outbound; Xray's built-in DNS client answers A/AAAA by querying
+// DNS-over-TCP (tcp://dnsServer:dnsPort, DoH 1.1.1.1 fallback
+// when the server blocks :53 egress), and those queries are
+// tag-routed (inboundTag "dns-query") through the proxy outbound,
+// so resolution rides the TCP transport and stays in the tunnel.
+// Non-A/AAAA queries get REFUSED (dns outbound default), which
+// resolvers fall back from immediately. No extra listener/port.
 
 import (
 	"bytes"
@@ -215,6 +230,8 @@ type xrayProfile struct {
 	Combo     *comboConfig `json:"combo"`
 	ComboVia  string       `json:"comboVia"` // predialer (default) | relay
 	SocksPort int          `json:"socksPort"`
+	DNSServer string       `json:"dnsServer"` // TUN DNS resolver IP (default 8.8.8.8)
+	DNSPort   int          `json:"dnsPort"`   // TUN DNS resolver port (default 53)
 }
 
 // rawXrayKeys are top-level raw-config keys that must never pass through.
@@ -324,6 +341,12 @@ func (p *xrayProfile) validate() error {
 	}
 	if p.SocksPort == ComboRelayPort {
 		return fmt.Errorf("xray socksPort must not collide with combo relay %d", ComboRelayPort)
+	}
+	if p.DNSServer != "" && net.ParseIP(p.DNSServer) == nil {
+		return fmt.Errorf("xray dnsServer %q is not an IP", p.DNSServer)
+	}
+	if p.DNSPort != 0 && (p.DNSPort < 1 || p.DNSPort > 65535) {
+		return fmt.Errorf("xray dnsPort %d invalid", p.DNSPort)
 	}
 	return nil
 }
@@ -546,7 +569,7 @@ func buildXrayConfig(p *xrayProfile) (map[string]any, error) {
 		})
 	}
 
-	return map[string]any{
+	gen := map[string]any{
 		// Never verbose: Xray logs print host/UUID/password.
 		"log":   map[string]any{"loglevel": "warning"},
 		"stats": map[string]any{},
@@ -566,7 +589,64 @@ func buildXrayConfig(p *xrayProfile) (map[string]any, error) {
 			},
 		},
 		"outbounds": outbounds,
-	}, nil
+	}
+	if p.Protocol != "freedom" {
+		// TUN DNS (:53 via tun2socks/SOCKS) must not depend on
+		// UDP through a WS-class outbound. Route it to a dns
+		// outbound; the built-in client queries DNS-over-TCP
+		// through the proxy outbound (tag "dns-query"). See the
+		// DNS note in the file header. Freedom is already
+		// direct, so it needs none of this.
+		resolver := p.DNSServer
+		if resolver == "" {
+			resolver = "8.8.8.8"
+		}
+		resolverPort := p.DNSPort
+		if resolverPort == 0 {
+			resolverPort = 53
+		}
+		servers := []any{map[string]any{
+			"address":   "tcp://" + net.JoinHostPort(resolver, fmt.Sprint(resolverPort)),
+			"tag":       "dns-query",
+			"timeoutMs": 4000,
+		}}
+		if p.DNSServer == "" {
+			// Server may block :53 egress; DoH on :443
+			// through the same proxy outbound still
+			// resolves. A custom dnsServer is exact
+			// (tests/panel), so no fallback then.
+			servers = append(servers, map[string]any{
+				"address":   "https://1.1.1.1/dns-query",
+				"tag":       "dns-query",
+				"timeoutMs": 4000,
+			})
+		}
+		gen["dns"] = map[string]any{"servers": servers}
+		gen["outbounds"] = append(outbounds, map[string]any{
+			"tag":      "dns-out",
+			"protocol": "dns",
+		})
+		gen["routing"] = map[string]any{
+			"rules": []any{
+				// Built-in client's own queries first:
+				// they target resolver:53 and must ride
+				// the proxy, never loop into dns-out.
+				map[string]any{
+					"type":        "field",
+					"inboundTag":  []any{"dns-query"},
+					"outboundTag": "proxy",
+				},
+				map[string]any{
+					"type":        "field",
+					"inboundTag":  []any{"socks-in"},
+					"port":        "53",
+					"network":     "udp,tcp",
+					"outboundTag": "dns-out",
+				},
+			},
+		}
+	}
+	return gen, nil
 }
 
 // StartXray starts the embedded Xray client from a structured profile

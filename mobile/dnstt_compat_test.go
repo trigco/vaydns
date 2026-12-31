@@ -73,8 +73,8 @@ func TestServerForAttemptSetsDnsttCompat(t *testing.T) {
 
 func TestMtuLevelsForConfigCompatEdnsLadder(t *testing.T) {
 	got := mtuLevelsForConfig(config{dnsttCompat: true, mtu: 1400})
-	// No 512 resting level: 1000 is the compat floor.
-	want := []int{1232, 1000}
+	// Single stock EDNS 4096 level; below-1232 levels FORMERR.
+	want := []int{4096}
 	if len(got) != len(want) {
 		t.Fatalf("levels = %v, want %v", got, want)
 	}

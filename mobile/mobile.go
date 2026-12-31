@@ -866,7 +866,10 @@ func run(ctx context.Context, cfg config, cb Callback, done chan struct{}, gen i
 		go func(c combo) {
 			defer wg.Done()
 			scfg := cfg
-			if perSessionRPS > 0 {
+			if perSessionRPS > 0 && !cfg.dnsttCompat {
+				// Compat pacing is set in attempt() (250 qps);
+				// injecting the carrier budget here made that
+				// guard false and compat ran at 1000 qps.
 				scfg.sharedRps = perSessionRPS
 			}
 			// Shared in-flight query budget across all
@@ -1052,6 +1055,10 @@ func attempt(ctx context.Context, cfg config, c combo, socksAddr string, mtu int
 				// Nitrogen per-query deadline would discard
 				// it. 5s also covers slow recursive paths.
 				r.UDPTimeout = compatUDPTimeout
+				// Stock dnstt shape: one shared UDP socket,
+				// not 64 fresh-socket workers that burn the
+				// full 5s deadline on FORMERR/NXDOMAIN.
+				r.UDPSharedSocket = true
 			}
 		}
 		return r, err

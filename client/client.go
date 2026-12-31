@@ -707,6 +707,16 @@ func (t *Tunnel) InitiateDNSPacketConn(domain dns.Name) error {
 		}
 		layer.createdAt = time.Now()
 		layer.rate = &byteRateSampler{}
+		if layer.forgedStats == nil {
+			// DoH/DoT/TCP/shared-socket transports never set
+			// forgedStats; without sharing one counter into
+			// the DNS conn, FORMERR/NXDOMAIN diagnostics
+			// read zero while the wire is being rejected.
+			layer.forgedStats = &ForgedStats{}
+			if i == 0 {
+				t.forgedStats = layer.forgedStats
+			}
+		}
 		layer.dnsConn = NewDNSPacketConnWithClientID(layer.resolverConn, layer.remoteAddr, domain, rateLimiter, maxQnameLen, t.TunnelServer.MaxNumLabels, t.wireConfig, layer.forgedStats, rrType, t.effectivePacketQueueSize(), t.effectiveQueueOverflowMode(), clientID)
 		edns := t.EDNSSize
 		if layer.resolver.EDNSSize > 0 {

@@ -512,14 +512,14 @@ var mtuLadderAll = []int{1500, 1400, 1232, 1000, 512}
 // no-data/truncation step-down (previously a fixed 1400 could never
 // escape a truncating local resolver).
 // mtuLevelsForConfig returns the MTU ladder for a run. dnsttCompat
-// levels are EDNS downstream caps (1232 = dnstt-server default, then
-// 1000). There is deliberately no 512 resting level: stock dnstt
-// answers do not fit usefully in 512, so resting there only pins a
-// dead session; 1000 is the floor and the ladder retries from there.
-// KCP MTU itself stays adaptive from the full-length QNAME.
+// uses the single stock dnstt EDNS size 4096: stock dnstt-server
+// FORMERRs any query whose EDNS size as seen by the authoritative
+// server is below its -mtu minimum (default 1232), and resolvers
+// clamp (512, 1220), so advertising 1232 sits on the minimum and
+// 1000 can never work. KCP MTU stays adaptive from the QNAME.
 func mtuLevelsForConfig(cfg config) []int {
 	if cfg.dnsttCompat {
-		return []int{1232, 1000}
+		return []int{4096}
 	}
 	return mtuLevelsFor(cfg.mtu)
 }

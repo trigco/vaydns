@@ -25,6 +25,14 @@ package mobile
 // generated dns outbound whose client queries DNS-over-TCP through
 // the proxy outbound (xray.go) — no local DNS listener at all.
 //
+//	127.0.0.1:1083  DnsFwdAddr      local DNS forwarder (dnsfwd.go),
+//	                                 ONLY while an Xray profile with
+//	                                 dnsMode=proxy runs: generated
+//	                                 routing sends inbound UDP :53 to
+//	                                 a socks outbound here, and it
+//	                                 relays as DNS-over-TCP through
+//	                                 the app SOCKS/proxy outbound.
+//
 // 1081 is deliberately not a local listener: it is the bond server port
 // on the VPS, reached through a DNS session's SOCKS upstream (bond.go).
 const (
@@ -32,4 +40,6 @@ const (
 	AppSocksAddr   = "127.0.0.1:1080"
 	ComboRelayPort = 1082
 	ComboRelayAddr = "127.0.0.1:1082"
+	DnsFwdPort     = 1083
+	DnsFwdAddr     = "127.0.0.1:1083"
 )

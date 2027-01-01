@@ -3,8 +3,12 @@ package mobile
 // WireGuard userspace client (wireguard-go, MIT) embedded in the same
 // gomobile AAR / Go runtime as VayDNS+Xray. The app builds the Android
 // TUN from the profile's AllowedIPs/DNS/MTU (Builder routes =
-// AllowedIPs, MTU 1280 default) and passes the fd here; this side owns
-// the device, UAPI config and handshake state.
+// AllowedIPs, Builder.setMtu before establish(), MTU 1280 Auto) and
+// passes the fd here; this side owns the device, UAPI config and
+// handshake state. The MTU is NEVER set from Go: an app has no
+// CAP_NET_ADMIN and the SIOCSIFMTU ioctl in tun.CreateTUNFromFile
+// fails with "permission denied" on Android — see wireguard_tun.go
+// (createTUNFromFD, unmonitored fd + pinned Builder MTU).
 //
 // Connected means DATA, not just device-up: StartWireGuardWithProbe
 // waits for the handshake timestamp of every default-route peer to
@@ -49,6 +53,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	log "github.com/sirupsen/logrus"
 	"golang.org/x/crypto/curve25519"
 	"golang.zx2c4.com/wireguard/conn"
 	"golang.zx2c4.com/wireguard/device"
@@ -517,26 +522,23 @@ func StartWireGuardWithProbe(uapiConfig string, tunFd int, mtu int, timeoutSecon
 }
 
 func startWireGuard(uapiConfig string, tunFd int, mtu int, timeoutSeconds int, probeSrcIP, probeDstIP string, cb Callback) error {
-	if mtu <= 0 {
-		mtu = 1280
-	}
-	if mtu < 576 {
-		mtu = 576
-	}
-	if mtu > 1420 {
-		// 1500-byte path minus WireGuard/UDP/IP overhead; a larger
-		// TUN MTU blackholes on carriers that drop fragments.
-		mtu = 1420
-	}
+	// mtu is the value Kotlin gave Builder.setMtu before
+	// establish() (Auto arrives as the 1280 default or 0); clamp
+	// identically on both sides so device MTU == Builder MTU.
+	mtu = clampWireGuardMTU(mtu)
 	if timeoutSeconds <= 0 {
 		timeoutSeconds = 20
 	}
-	file := os.NewFile(uintptr(tunFd), "tun")
-	rawTun, err := tun.CreateTUNFromFile(file, mtu)
+	log.Infof("wireguard stage=tun-create mtu=%d", mtu)
+	// NOT tun.CreateTUNFromFile: it SIOCSIFMTU-ioctls the MTU,
+	// which Android denies to apps ("failed to set MTU of TUN
+	// device: permission denied"). The Builder already set it.
+	rawTun, err := createTUNFromFD(tunFd, mtu)
 	if err != nil {
-		_ = file.Close()
+		log.Warnf("wireguard stage=tun-create result=fail mtu=%d err=%v", mtu, err)
 		return fmt.Errorf("wireguard tun: %w", err)
 	}
+	log.Infof("wireguard stage=tun-ready mtu=%d", mtu)
 	return startWireGuardOnTun(uapiConfig, rawTun, mtu, timeoutSeconds, probeSrcIP, probeDstIP, cb)
 }
 
@@ -558,8 +560,10 @@ func startWireGuardWithBind(uapiConfig string, rawTun tun.Device, bind conn.Bind
 	baseline := wgPeerStats(dev)
 	if err := dev.Up(); err != nil {
 		dev.Close()
+		log.Warnf("wireguard stage=device-up result=fail mtu=%d err=%v", mtu, err)
 		return fmt.Errorf("wireguard up: %w", err)
 	}
+	log.Infof("wireguard stage=device-up mtu=%d", mtu)
 	sess := &wgSession{dev: dev, bind: bind, tun: pt, done: make(chan struct{})}
 
 	wgMu.Lock()
@@ -612,14 +616,17 @@ func startWireGuardWithBind(uapiConfig string, rawTun tun.Device, bind conn.Bind
 		time.Sleep(200 * time.Millisecond)
 	}
 
+	log.Infof("wireguard stage=handshake result=ok mtu=%d", mtu)
 	if err := wgDataProbe(sess, probeSrcIP, probeDstIP); err != nil {
 		select {
 		case <-sess.done:
 			return errors.New("wireguard start stopped")
 		default:
 		}
+		log.Warnf("wireguard stage=data-probe result=fail mtu=%d err=%v", mtu, err)
 		return fail(err)
 	}
+	log.Infof("wireguard stage=connected mtu=%d", mtu)
 	if cb != nil {
 		cb.OnState(StateConnected, "wireguard handshake+data", "")
 	}

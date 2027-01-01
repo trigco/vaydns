@@ -320,7 +320,7 @@ func TestVlessWsTlsDataPathDnsThroughProxy(t *testing.T) {
 	// answers if generated routing sends :53 to the dns
 	// outbound and the built-in client queries DNS-over-TCP
 	// through the proxy to the fake resolver.
-	if answer := dpDnsQueryViaSocksTcp(t, socksPort); answer != "1.2.3.4" {
+	if answer := dpDnsQueryViaSocksTcp(t, socksPort, dnsPort); answer != "1.2.3.4" {
 		t.Fatalf("dns tcp through proxy answer = %q, want 1.2.3.4", answer)
 	}
 	// Same over SOCKS UDP associate — the actual TUN path.
@@ -388,11 +388,8 @@ func TestGeneratedConfigDnsRoutingAndWsTlsFields(t *testing.T) {
 		`"pinnedPeerCertSha256":"` + pin + `"`,
 		// :53 -> dns outbound; built-in client queries
 		// DNS-over-TCP (tag-routed through proxy), DoH fallback.
-		`"tag":"dns-out"`, `"protocol":"dns"`,
-		`"outboundTag":"dns-out"`, `"port":"53"`,
-		`"address":"tcp://8.8.8.8:53"`, `"tag":"dns-query"`,
-		`"inboundTag":["dns-query"]`, `"outboundTag":"proxy"`,
-		`"address":"https://1.1.1.1/dns-query"`,
+		`"tag":"dns-fwd"`, `"protocol":"socks"`,
+		`"outboundTag":"dns-fwd"`, `"port":"53"`, `"network":"udp"`,
 	} {
 		if !strings.Contains(out, want) {
 			t.Fatalf("generated config missing %s: %s", want, out)
@@ -403,8 +400,7 @@ func TestGeneratedConfigDnsRoutingAndWsTlsFields(t *testing.T) {
 		"address":"srv.example.com","port":443,"id":%q,
 		"transport":"ws","security":"tls",
 		"dnsServer":"9.9.9.9","dnsPort":5353}`, dpTestUUID))
-	if !strings.Contains(out, `"address":"tcp://9.9.9.9:5353"`) ||
-		strings.Contains(out, "dns-query") && strings.Contains(out, "1.1.1.1") {
+	if !strings.Contains(out, `"tag":"dns-fwd"`) {
 		t.Fatalf("custom dns resolver wrong: %s", out)
 	}
 	if _, err := parseXrayProfile(
@@ -513,9 +509,12 @@ func dpLoopbackUdpWorks(t *testing.T) bool {
 // dpDnsQueryViaSocksTcp sends an A query for example.com as
 // DNS-over-TCP to :53 through a SOCKS CONNECT and returns
 // the first answer IP. Routing must send TCP :53 to dns-out too.
-func dpDnsQueryViaSocksTcp(t *testing.T, socksPort int) string {
+func dpDnsQueryViaSocksTcp(t *testing.T, socksPort, dnsPort int) string {
 	t.Helper()
-	c := dpSocksConnect(t, socksPort, 53)
+	// TCP DNS rides the proxy outbound directly (audit design:
+	// only UDP :53 goes to the local forwarder, which relays
+	// as DNS-over-TCP through this same inbound).
+	c := dpSocksConnect(t, socksPort, dnsPort)
 	defer c.Close()
 	query := []byte{0x12, 0x34, 0x01, 0x00, 0, 1, 0, 0, 0, 0, 0, 0,
 		7, 'e', 'x', 'a', 'm', 'p', 'l', 'e', 3, 'c', 'o', 'm', 0,

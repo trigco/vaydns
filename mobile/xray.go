@@ -66,6 +66,23 @@ package mobile
 // so resolution rides the TCP transport and stays in the tunnel.
 // Non-A/AAAA queries get REFUSED (dns outbound default), which
 // resolvers fall back from immediately. No extra listener/port.
+//	dnsMode    proxy (default) | direct — how TUN DNS (port 53 from
+//	           the SOCKS inbound) resolves; see buildXrayConfig.
+//
+// DNS: the TUN hands apps a resolver IP, tun2socks turns that into
+// SOCKS UDP/TCP to :53, and a VLESS/WS-class outbound often cannot
+// carry UDP at all — connected, zero data. The generated config
+// therefore routes inbound UDP :53 to the local DNS forwarder
+// (dnsfwd.go, 127.0.0.1:1083), which relays each query as
+// DNS-over-TCP through the app SOCKS inbound and thus the proxy
+// outbound — queries stay inside the tunnel over any TCP
+// transport (Xray's own dns outbound would answer A/AAAA over the
+// direct dialer). TCP :53 routes straight to the proxy outbound.
+// dnsMode=direct is the
+// Kotlin probe's fallback when the server blocks :53 egress: the
+// built-in DNS client queries DoH 1.1.1.1 (plain 8.8.8.8 second)
+// over the protected direct dialer — functional, but queries leave
+// the tunnel, so it is never the first choice.
 
 import (
 	"bytes"
@@ -74,6 +91,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"strconv"
 	"strings"
 	"sync"
 	"syscall"
@@ -223,15 +241,70 @@ type xrayProfile struct {
 	ShortID     string `json:"shortId"`
 	SpiderX     string `json:"spiderX"`
 
+	// FinalMask is a raw finalmask JSON object (validated,
+	// emitted as streamSettings.finalmask); Fragment is the
+	// "packets,length,delay" shorthand expanded into a
+	// finalmask tcp fragment mask; Obfs/ObfsPassword are the
+	// Hysteria2 salamander finalmask udp mask.
+	HeadersRaw     string `json:"-"`             // JSON object, ws/httpupgrade/xhttp
+	EchConfigList  string `json:"echConfigList"` // tlsSettings.echConfigList
+	Extra          string `json:"extra"`         // xhttpSettings.extra JSON object
+	HeaderType     string `json:"headerType"`    // tcp http / kcp header type
+	Seed           string `json:"seed"`          // kcp seed
+	FinalMaskRaw   string `json:"finalMask"`
+	Fragment       string `json:"fragment"`
+	Obfs           string `json:"obfs"`
+	ObfsPassword   string `json:"obfsPassword"`
+	MuxEnabled     bool   `json:"muxEnabled"`
+	MuxConcurrency int    `json:"muxConcurrency"`
+
 	PinnedPeerCertSha256 string `json:"pinnedPeerCertSha256"`
 	VerifyPeerCertByName string `json:"verifyPeerCertByName"`
 	AllowInsecure        bool   `json:"allowInsecure"` // legacy; translated, never emitted
+
+	Username                string            `json:"username"`
+	ECHForceQuery           string            `json:"echForceQuery"`
+	TLSMinVersion           string            `json:"tlsMinVersion"`
+	TLSMaxVersion           string            `json:"tlsMaxVersion"`
+	CurvePreferences        string            `json:"curvePreferences"`
+	EnableSessionResumption bool              `json:"enableSessionResumption"`
+	VerifyPeerCertInNames   string            `json:"verifyPeerCertInNames"`
+	Mldsa65Verify           string            `json:"mldsa65Verify"`
+	Headers                 map[string]string `json:"headers"`
+	HeartbeatPeriod         int               `json:"heartbeatPeriod"`
+	GrpcMultiMode           bool              `json:"grpcMultiMode"`
+	GrpcIdleTimeout         int               `json:"grpcIdleTimeout"`
+	GrpcHealthCheckTimeout  int               `json:"grpcHealthCheckTimeout"`
+	GrpcPermitWithoutStream bool              `json:"grpcPermitWithoutStream"`
+	GrpcInitialWindowsSize  int               `json:"grpcInitialWindowsSize"`
+	UserAgent               string            `json:"userAgent"`
+	XhttpExtra              json.RawMessage   `json:"xhttpExtra"`
+	KcpMtu                  int               `json:"kcpMtu"`
+	KcpTti                  int               `json:"kcpTti"`
+	KcpUplinkCapacity       int               `json:"kcpUplinkCapacity"`
+	KcpDownlinkCapacity     int               `json:"kcpDownlinkCapacity"`
+	KcpCongestion           *bool             `json:"kcpCongestion"`
+	KcpReadBufferSize       int               `json:"kcpReadBufferSize"`
+	KcpWriteBufferSize      int               `json:"kcpWriteBufferSize"`
+	PortHopping             string            `json:"portHopping"`
+	UpMbps                  int               `json:"upMbps"`
+	DownMbps                int               `json:"downMbps"`
+	Congestion              string            `json:"congestion"`
+	FinalMask               *xrayFinalMask    `json:"finalmask"`
+	Mux                     *xrayMux          `json:"mux"`
+	Sniffing                *xraySniffing     `json:"sniffing"`
+	Sockopt                 *xraySockopt      `json:"sockopt"`
+	UoT                     bool              `json:"uot"`
+	UoTVersion              int               `json:"uotVersion"`
+	DNSServers              []string          `json:"dnsServers"`
+	DNSQueryStrategy        string            `json:"dnsQueryStrategy"`
 
 	Combo     *comboConfig `json:"combo"`
 	ComboVia  string       `json:"comboVia"` // predialer (default) | relay
 	SocksPort int          `json:"socksPort"`
 	DNSServer string       `json:"dnsServer"` // TUN DNS resolver IP (default 8.8.8.8)
 	DNSPort   int          `json:"dnsPort"`   // TUN DNS resolver port (default 53)
+	DNSMode   string       `json:"dnsMode"`   // proxy (default) | direct
 }
 
 // rawXrayKeys are top-level raw-config keys that must never pass through.
@@ -239,7 +312,7 @@ var rawXrayKeys = []string{
 	"inbounds", "outbounds", "routing", "dns", "log", "stats", "policy",
 	"api", "metrics", "observatory", "burstObservatory", "reverse",
 	"fakedns", "fakeDns", "streamSettings", "settings",
-	"sockopt", "dialerProxy",
+	"dialerProxy",
 }
 
 func parseXrayProfile(profileJSON string) (*xrayProfile, error) {
@@ -252,6 +325,25 @@ func parseXrayProfile(profileJSON string) (*xrayProfile, error) {
 			return nil, fmt.Errorf("xray raw config not accepted (%q): pass a structured profile, config is generated", k)
 		}
 	}
+	// Accept both editor forms: mux bool|object, headers
+	// string-JSON|object (Kotlin manual + audit slices).
+	if v, ok := raw["mux"]; ok && (string(v) == "true" || string(v) == "false") {
+		if string(v) == "true" {
+			raw["mux"] = json.RawMessage(`{"enabled":true}`)
+		} else {
+			delete(raw, "mux")
+		}
+		profileJSONBytes, _ := json.Marshal(raw)
+		profileJSON = string(profileJSONBytes)
+	}
+	if v, ok := raw["headers"]; ok && len(v) > 0 && v[0] == '"' {
+		var s string
+		if err := json.Unmarshal(v, &s); err == nil && s != "" {
+			raw["headers"] = json.RawMessage(s)
+			profileJSONBytes, _ := json.Marshal(raw)
+			profileJSON = string(profileJSONBytes)
+		}
+	}
 	var p xrayProfile
 	dec := json.NewDecoder(bytes.NewReader([]byte(profileJSON)))
 	dec.DisallowUnknownFields()
@@ -259,6 +351,9 @@ func parseXrayProfile(profileJSON string) (*xrayProfile, error) {
 		return nil, fmt.Errorf("xray profile: %w", err)
 	}
 	if err := p.validate(); err != nil {
+		return nil, err
+	}
+	if err := p.validateStream(); err != nil {
 		return nil, err
 	}
 	return &p, nil
@@ -269,8 +364,20 @@ func (p *xrayProfile) validate() error {
 	p.Transport = strings.ToLower(strings.TrimSpace(p.Transport))
 	p.Security = strings.ToLower(strings.TrimSpace(p.Security))
 	p.ComboVia = strings.ToLower(strings.TrimSpace(p.ComboVia))
+	p.DNSMode = strings.ToLower(strings.TrimSpace(p.DNSMode))
+	switch p.DNSMode {
+	case "", "proxy", "direct":
+	default:
+		return fmt.Errorf("xray dnsMode %q not supported", p.DNSMode)
+	}
+	if p.DNSPort != 0 && (p.DNSPort < 1 || p.DNSPort > 65535) {
+		return fmt.Errorf("xray dnsPort %d invalid", p.DNSPort)
+	}
+	if p.DNSServer != "" && net.ParseIP(p.DNSServer) == nil {
+		return fmt.Errorf("xray dnsServer %q is not an IP", p.DNSServer)
+	}
 	switch p.Protocol {
-	case "vless", "vmess", "trojan", "shadowsocks", "hysteria", "freedom":
+	case "vless", "vmess", "trojan", "shadowsocks", "hysteria", "socks", "freedom":
 	default:
 		return fmt.Errorf("xray protocol %q not supported", p.Protocol)
 	}
@@ -318,6 +425,73 @@ func (p *xrayProfile) validate() error {
 	}
 	if p.Security == "reality" && p.PublicKey == "" {
 		return errors.New("xray reality publicKey required")
+	}
+	for _, jf := range []struct{ name, v string }{
+		{"headers", p.HeadersRaw}, {"extra", p.Extra},
+	} {
+		if jf.v != "" {
+			var m map[string]json.RawMessage
+			if err := json.Unmarshal([]byte(jf.v), &m); err != nil {
+				return fmt.Errorf("xray %s must be a JSON object: %w", jf.name, err)
+			}
+		}
+	}
+	if p.HeaderType != "" && p.HeaderType != "none" {
+		switch p.Transport {
+		case "tcp":
+			if p.HeaderType != "http" {
+				return fmt.Errorf("xray tcp header %q not supported", p.HeaderType)
+			}
+		case "kcp":
+			switch p.HeaderType {
+			case "srtp", "utp", "wechat-video", "dtls", "wireguard":
+			default:
+				return fmt.Errorf("xray kcp header %q not supported", p.HeaderType)
+			}
+		default:
+			return errors.New("xray headerType needs tcp or kcp transport")
+		}
+	}
+	if p.FinalMaskRaw != "" {
+		var fm map[string]json.RawMessage
+		if err := json.Unmarshal([]byte(p.FinalMaskRaw), &fm); err != nil {
+			return fmt.Errorf("xray finalMask must be a JSON object: %w", err)
+		}
+		for k := range fm {
+			if k != "tcp" && k != "udp" && k != "quicParams" {
+				return fmt.Errorf("xray finalMask key %q not supported", k)
+			}
+		}
+	}
+	if p.Fragment != "" {
+		parts := strings.Split(p.Fragment, ",")
+		if len(parts) != 3 || parts[0] == "" {
+			return errors.New("xray fragment must be packets,length,delay")
+		}
+		for _, r := range parts[1:] {
+			lo, hi, ok := strings.Cut(r, "-")
+			loN, err1 := strconv.Atoi(lo)
+			hiN, err2 := loN, error(nil)
+			if ok {
+				hiN, err2 = strconv.Atoi(hi)
+			}
+			if err1 != nil || err2 != nil || loN < 0 || hiN < loN {
+				return fmt.Errorf("xray fragment range %q invalid", r)
+			}
+		}
+		switch p.Transport {
+		case "tcp", "ws", "xhttp", "splithttp", "httpupgrade":
+		default:
+			return errors.New("xray fragment needs a TCP transport")
+		}
+	}
+	if p.Obfs != "" {
+		if p.Protocol != "hysteria" || p.Obfs != "salamander" || p.ObfsPassword == "" {
+			return errors.New("xray obfs: only hysteria salamander with password")
+		}
+	}
+	if p.MuxConcurrency < 0 || p.MuxConcurrency > 1024 {
+		return errors.New("xray muxConcurrency must be 0-1024")
 	}
 	if err := validateCertPin(p.PinnedPeerCertSha256); err != nil {
 		return err
@@ -395,6 +569,9 @@ func (p *xrayProfile) tlsSettings() map[string]any {
 	if p.Fingerprint != "" {
 		ts["fingerprint"] = p.Fingerprint
 	}
+	if p.EchConfigList != "" {
+		ts["echConfigList"] = p.EchConfigList
+	}
 	if p.PinnedPeerCertSha256 != "" {
 		ts["pinnedPeerCertSha256"] = p.PinnedPeerCertSha256
 	}
@@ -454,6 +631,27 @@ func buildXrayConfig(p *xrayProfile) (map[string]any, error) {
 		settings["port"] = p.Port
 		settings["method"] = p.Method
 		settings["password"] = p.Password
+		if p.UoT {
+			settings["uot"] = true
+			if p.UoTVersion > 0 {
+				settings["UoTVersion"] = p.UoTVersion
+			}
+		}
+	case "socks":
+		settings["address"] = p.Address
+		settings["port"] = p.Port
+		if p.Username != "" {
+			settings["user"] = p.Username
+		}
+		if p.Password != "" {
+			settings["pass"] = p.Password
+		}
+		if p.UoT {
+			settings["uot"] = true
+			if p.UoTVersion > 0 {
+				settings["UoTVersion"] = p.UoTVersion
+			}
+		}
 	case "hysteria":
 		settings["version"] = 2
 		settings["address"] = p.Address
@@ -468,6 +666,29 @@ func buildXrayConfig(p *xrayProfile) (map[string]any, error) {
 	if p.Protocol != "freedom" {
 		stream["network"] = network
 		switch p.Transport {
+		case "tcp":
+			if p.HeaderType == "http" {
+				req := map[string]any{"version": "1.1", "method": "GET"}
+				if p.Path != "" {
+					req["path"] = []any{p.Path}
+				}
+				if p.Host != "" {
+					req["headers"] = map[string]any{
+						"Host": []any{p.Host},
+					}
+				}
+				stream["tcpSettings"] = map[string]any{
+					"header": map[string]any{
+						"type": "http", "request": req,
+					},
+				}
+			}
+		case "kcp":
+			// header/seed migrated to finalmask udp masks
+			// (finalMaskMap); core rejects them in kcpSettings.
+			if kcp := p.kcpMap(); len(kcp) > 0 {
+				stream["kcpSettings"] = kcp
+			}
 		case "ws":
 			ws := map[string]any{}
 			if p.Host != "" {
@@ -475,6 +696,13 @@ func buildXrayConfig(p *xrayProfile) (map[string]any, error) {
 			}
 			if p.Path != "" {
 				ws["path"] = p.Path
+			}
+			if len(p.Headers) > 0 {
+				h := map[string]any{}
+				for k, v := range p.Headers {
+					h[k] = v
+				}
+				ws["headers"] = h
 			}
 			stream["wsSettings"] = ws
 		case "httpupgrade":
@@ -484,6 +712,13 @@ func buildXrayConfig(p *xrayProfile) (map[string]any, error) {
 			}
 			if p.Path != "" {
 				hu["path"] = p.Path
+			}
+			if len(p.Headers) > 0 {
+				h := map[string]any{}
+				for k, v := range p.Headers {
+					h[k] = v
+				}
+				hu["headers"] = h
 			}
 			stream["httpupgradeSettings"] = hu
 		case "grpc":
@@ -505,6 +740,18 @@ func buildXrayConfig(p *xrayProfile) (map[string]any, error) {
 			}
 			if p.Mode != "" {
 				xh["mode"] = p.Mode
+			}
+			if len(p.Headers) > 0 {
+				h := map[string]any{}
+				for k, v := range p.Headers {
+					h[k] = v
+				}
+				xh["headers"] = h
+			}
+			if p.Extra != "" {
+				var ex map[string]any
+				_ = json.Unmarshal([]byte(p.Extra), &ex)
+				xh["extra"] = ex
 			}
 			stream["xhttpSettings"] = xh
 		case "hysteria":
@@ -544,10 +791,74 @@ func buildXrayConfig(p *xrayProfile) (map[string]any, error) {
 		}
 	}
 
+	// finalmask / fragment / salamander obfs.
+	if p.Protocol != "freedom" &&
+		(p.FinalMaskRaw != "" || p.FinalMask != nil ||
+			p.Fragment != "" || p.Obfs != "" ||
+			p.Seed != "" || p.PortHopping != "" ||
+			p.UpMbps > 0 || p.DownMbps > 0 ||
+			p.Congestion != "" ||
+			(p.Transport == "kcp" && p.HeaderType != "" &&
+				p.HeaderType != "none")) {
+		fm := map[string]any{}
+		if typed := p.finalMaskMap(); typed != nil {
+			fm = typed
+		}
+		if p.FinalMaskRaw != "" {
+			rawFm := map[string]any{}
+			_ = json.Unmarshal([]byte(p.FinalMaskRaw), &rawFm)
+			for k, v := range rawFm {
+				if _, exists := fm[k]; !exists {
+					fm[k] = v
+				}
+			}
+		}
+		if p.Fragment != "" {
+			parts := strings.Split(p.Fragment, ",")
+			tcp, _ := fm["tcp"].([]any)
+			fm["tcp"] = append(tcp, map[string]any{
+				"type": "fragment",
+				"settings": map[string]any{
+					"packets": parts[0],
+					"length":  parts[1],
+					"delay":   parts[2],
+				},
+			})
+		}
+		if p.Obfs == "salamander" {
+			udp, _ := fm["udp"].([]any)
+			fm["udp"] = append(udp, map[string]any{
+				"type": "salamander",
+				"settings": map[string]any{
+					"password": p.ObfsPassword,
+				},
+			})
+		}
+		stream["finalmask"] = fm
+	}
+
 	proxy := map[string]any{
 		"tag":      "proxy",
 		"protocol": p.Protocol,
 		"settings": settings,
+	}
+	if p.Protocol != "freedom" {
+		if mux := p.muxMap(); mux != nil {
+			if _, ok := mux["concurrency"]; !ok &&
+				p.MuxConcurrency > 0 {
+				mux["concurrency"] = p.MuxConcurrency
+			}
+			proxy["mux"] = mux
+		} else if p.MuxEnabled {
+			mux := map[string]any{"enabled": true}
+			if p.MuxConcurrency > 0 {
+				mux["concurrency"] = p.MuxConcurrency
+			}
+			proxy["mux"] = mux
+		}
+	}
+	if sockopt := p.sockoptMap(); sockopt != nil && len(sockopt) > 0 {
+		stream["sockopt"] = sockopt
 	}
 	if len(stream) > 0 {
 		proxy["streamSettings"] = stream
@@ -569,6 +880,16 @@ func buildXrayConfig(p *xrayProfile) (map[string]any, error) {
 		})
 	}
 
+	inbound := map[string]any{
+		"tag":      "socks-in",
+		"listen":   "127.0.0.1",
+		"port":     socksPort,
+		"protocol": "socks",
+		"settings": map[string]any{"udp": true, "auth": "noauth"},
+	}
+	if sniffing := p.sniffingMap(); sniffing != nil {
+		inbound["sniffing"] = sniffing
+	}
 	gen := map[string]any{
 		// Never verbose: Xray logs print host/UUID/password.
 		"log":   map[string]any{"loglevel": "warning"},
@@ -579,69 +900,72 @@ func buildXrayConfig(p *xrayProfile) (map[string]any, error) {
 				"statsOutboundDownlink": true,
 			},
 		},
-		"inbounds": []any{
-			map[string]any{
-				"tag":      "socks-in",
-				"listen":   "127.0.0.1",
-				"port":     socksPort,
-				"protocol": "socks",
-				"settings": map[string]any{"udp": true, "auth": "noauth"},
-			},
-		},
+		"inbounds":  []any{inbound},
 		"outbounds": outbounds,
 	}
 	if p.Protocol != "freedom" {
 		// TUN DNS (:53 via tun2socks/SOCKS) must not depend on
 		// UDP through a WS-class outbound. Route it to a dns
-		// outbound; the built-in client queries DNS-over-TCP
-		// through the proxy outbound (tag "dns-query"). See the
-		// DNS note in the file header. Freedom is already
-		// direct, so it needs none of this.
-		resolver := p.DNSServer
-		if resolver == "" {
-			resolver = "8.8.8.8"
-		}
-		resolverPort := p.DNSPort
-		if resolverPort == 0 {
-			resolverPort = 53
-		}
-		servers := []any{map[string]any{
-			"address":   "tcp://" + net.JoinHostPort(resolver, fmt.Sprint(resolverPort)),
-			"tag":       "dns-query",
-			"timeoutMs": 4000,
-		}}
-		if p.DNSServer == "" {
-			// Server may block :53 egress; DoH on :443
-			// through the same proxy outbound still
-			// resolves. A custom dnsServer is exact
-			// (tests/panel), so no fallback then.
-			servers = append(servers, map[string]any{
-				"address":   "https://1.1.1.1/dns-query",
-				"tag":       "dns-query",
-				"timeoutMs": 4000,
-			})
-		}
-		gen["dns"] = map[string]any{"servers": servers}
-		gen["outbounds"] = append(outbounds, map[string]any{
+		// outbound; everything else falls through to "proxy"
+		// (first outbound). See dnsMode in the file header.
+		dnsOut := map[string]any{
 			"tag":      "dns-out",
 			"protocol": "dns",
-		})
+		}
+		if p.DNSMode == "direct" {
+			// Built-in DNS client over the protected direct
+			// dialer: DoH first (carrier cannot tamper),
+			// plain second. UseIPv4: a direct AAAA answer
+			// would send apps at IPv6 the proxy may not
+			// carry, stalling instead of loading.
+			dnsOut["settings"] = map[string]any{}
+			servers := []any{
+				"https://1.1.1.1/dns-query",
+				"8.8.8.8",
+			}
+			if len(p.DNSServers) > 0 {
+				servers = servers[:0]
+				for _, srv := range p.DNSServers {
+					if srv = strings.TrimSpace(srv); srv != "" {
+						servers = append(servers, srv)
+					}
+				}
+			}
+			strategy := p.DNSQueryStrategy
+			if strategy == "" {
+				strategy = "UseIPv4"
+			}
+			gen["dns"] = map[string]any{
+				"servers":       servers,
+				"queryStrategy": strategy,
+			}
+		} else {
+			// UDP :53 -> local forwarder (dnsfwd.go),
+			// which relays DNS-over-TCP through the
+			// proxy outbound. TCP :53 falls through to
+			// the proxy outbound directly.
+			dnsOut = map[string]any{
+				"tag":      "dns-fwd",
+				"protocol": "socks",
+				"settings": map[string]any{
+					"address": "127.0.0.1",
+					"port":    DnsFwdPort,
+				},
+			}
+		}
+		gen["outbounds"] = append(outbounds, dnsOut)
+		network := "udp"
+		if p.DNSMode == "direct" {
+			network = "udp,tcp"
+		}
 		gen["routing"] = map[string]any{
 			"rules": []any{
-				// Built-in client's own queries first:
-				// they target resolver:53 and must ride
-				// the proxy, never loop into dns-out.
-				map[string]any{
-					"type":        "field",
-					"inboundTag":  []any{"dns-query"},
-					"outboundTag": "proxy",
-				},
 				map[string]any{
 					"type":        "field",
 					"inboundTag":  []any{"socks-in"},
 					"port":        "53",
-					"network":     "udp,tcp",
-					"outboundTag": "dns-out",
+					"network":     network,
+					"outboundTag": dnsOut["tag"],
 				},
 			},
 		}
@@ -680,6 +1004,27 @@ func StartXray(profileJSON string, cb Callback) error {
 	defer xrayMu.Unlock()
 	stopXrayLocked()
 
+	// DNS forwarder first (dnsMode=proxy): generated routing
+	// sends inbound UDP :53 to it. A bind failure is a plain
+	// start error, never a silent DNS-less "connected".
+	if p.Protocol != "freedom" && p.DNSMode != "direct" {
+		socksPort := p.SocksPort
+		if socksPort == 0 {
+			socksPort = AppSocksPort
+		}
+		resolver := p.DNSServer
+		if resolver == "" {
+			resolver = "8.8.8.8"
+		}
+		resolverPort := p.DNSPort
+		if resolverPort == 0 {
+			resolverPort = 53
+		}
+		if err := startDnsForwarder(socksPort, resolver, resolverPort); err != nil {
+			return err
+		}
+	}
+
 	// Install combo routing before the instance can dial. Pre-dialer
 	// mode also covers plain profiles (cfg nil = protected
 	// pass-through) so protect never depends on whether Xray's
@@ -703,12 +1048,14 @@ func StartXray(profileJSON string, cb Callback) error {
 	if err != nil {
 		internet.UseAlternativeSystemDialer(&comboPreDialer{})
 		stopComboRelayLocked()
+		stopDnsForwarder()
 		return fmt.Errorf("xray new: %w", err)
 	}
 	if err := inst.Start(); err != nil {
 		_ = inst.Close()
 		internet.UseAlternativeSystemDialer(&comboPreDialer{})
 		stopComboRelayLocked()
+		stopDnsForwarder()
 		return fmt.Errorf("xray start: %w", err)
 	}
 	xrayInstance = inst
@@ -730,6 +1077,7 @@ func StopXray() {
 }
 
 func stopXrayLocked() {
+	stopDnsForwarder()
 	if xrayInstance != nil {
 		_ = xrayInstance.Close()
 		xrayInstance = nil

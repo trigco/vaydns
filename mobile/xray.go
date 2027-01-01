@@ -5,7 +5,10 @@ package mobile
 // registered: no commander/API, metrics, observatory, reverse, FakeDNS,
 // TOML/YAML loaders, or inbound VLESS/VMess servers. This keeps the APK
 // delta as small as a full Xray client allows while covering
-// VLESS/VMess/Trojan/Shadowsocks(+2022)/WireGuard/Hysteria outbounds over
+// VLESS/VMess/Trojan/Shadowsocks(+2022)/WireGuard/Hysteria and plain
+// SOCKS5/HTTP(S) proxy outbounds (proxy/socks + proxy/http are already
+// registered for the local inbound / combo chain, so no size delta;
+// SOCKS4 has no core outbound and rides the combo relay + freedom) over
 // TCP/WS/gRPC/XHTTP(splitHTTP)/HTTPUpgrade/mKCP/TLS/Reality/UDP.
 //
 // GENERATED CONFIG ONLY (Option A): StartXray takes a structured
@@ -35,10 +38,11 @@ package mobile
 //
 // Profile JSON fields (all optional except as validated):
 //
-//	protocol   vless|vmess|trojan|shadowsocks|hysteria|freedom
+//	protocol   vless|vmess|trojan|shadowsocks|hysteria|socks|socks4|http|wireguard|freedom
 //	address, port
 //	id         vless/vmess UUID
-//	password   trojan/shadowsocks
+//	password   trojan/shadowsocks; socks/http proxy password
+//	username   socks/socks4/http proxy user (socks4: user ID only)
 //	method     shadowsocks cipher (incl. 2022-blake3-*)
 //	flow, encryption        vless
 //	cipher                  vmess security (auto|aes-128-gcm|chacha20-poly1305|none|zero)
@@ -296,6 +300,14 @@ type xrayProfile struct {
 	Sockopt                 *xraySockopt      `json:"sockopt"`
 	UoT                     bool              `json:"uot"`
 	UoTVersion              int               `json:"uotVersion"`
+	WgSecretKey             string            `json:"wgSecretKey"`
+	WgPeerPublicKey         string            `json:"wgPeerPublicKey"`
+	WgPreSharedKey          string            `json:"wgPreSharedKey"`
+	WgLocalAddress          []string          `json:"wgLocalAddress"`
+	WgAllowedIPs            []string          `json:"wgAllowedIPs"`
+	WgReserved              []int             `json:"wgReserved"`
+	WgMtu                   int               `json:"wgMtu"`
+	WgKeepAlive             int               `json:"wgKeepAlive"`
 	DNSServers              []string          `json:"dnsServers"`
 	DNSQueryStrategy        string            `json:"dnsQueryStrategy"`
 
@@ -377,7 +389,7 @@ func (p *xrayProfile) validate() error {
 		return fmt.Errorf("xray dnsServer %q is not an IP", p.DNSServer)
 	}
 	switch p.Protocol {
-	case "vless", "vmess", "trojan", "shadowsocks", "hysteria", "socks", "freedom":
+	case "vless", "vmess", "trojan", "shadowsocks", "hysteria", "socks", "socks4", "http", "wireguard", "freedom":
 	default:
 		return fmt.Errorf("xray protocol %q not supported", p.Protocol)
 	}
@@ -399,12 +411,40 @@ func (p *xrayProfile) validate() error {
 		if p.Password == "" || p.Method == "" {
 			return errors.New("xray shadowsocks method/password required")
 		}
+	case "http":
+		// Core flat HTTP client drops pass when user is empty.
+		if p.Password != "" && p.Username == "" {
+			return errors.New("xray http password needs a username")
+		}
+	case "wireguard":
+		if p.WgSecretKey == "" || p.WgPeerPublicKey == "" {
+			return errors.New("xray wireguard secretKey/peer publicKey required")
+		}
+		if len(p.WgReserved) != 0 && len(p.WgReserved) != 3 {
+			return errors.New("xray wireguard reserved must be 3 bytes")
+		}
+		for _, b := range p.WgReserved {
+			if b < 0 || b > 255 {
+				return errors.New("xray wireguard reserved byte out of range")
+			}
+		}
+		if p.WgMtu != 0 && (p.WgMtu < 576 || p.WgMtu > 9000) {
+			return errors.New("xray wireguard mtu must be 576-9000")
+		}
 	}
 	if p.Transport == "" {
 		p.Transport = "tcp"
 	}
 	if p.Protocol == "hysteria" {
 		p.Transport = "hysteria"
+	}
+	if p.Protocol == "http" || p.Protocol == "wireguard" {
+		if p.Transport != "tcp" {
+			return fmt.Errorf("xray %s outbound needs tcp transport", p.Protocol)
+		}
+	}
+	if p.Protocol == "wireguard" && p.Security != "" && p.Security != "none" {
+		return errors.New("xray wireguard outbound has no tls/reality security")
 	}
 	switch p.Transport {
 	case "tcp", "ws", "grpc", "xhttp", "splithttp", "httpupgrade", "kcp", "hysteria":
@@ -425,6 +465,47 @@ func (p *xrayProfile) validate() error {
 	}
 	if p.Security == "reality" && p.PublicKey == "" {
 		return errors.New("xray reality publicKey required")
+	}
+	if p.Protocol == "socks" || p.Protocol == "socks4" || p.Protocol == "http" {
+		// Plain proxy IS the server: no transport, no Reality,
+		// no combo chain on top of it. Core conf drops a
+		// password with no username (flat user/pass gate), so
+		// reject that shape instead of silently going no-auth.
+		if p.Transport != "tcp" {
+			return fmt.Errorf("xray %s proxy has no transport %q", p.Protocol, p.Transport)
+		}
+		if p.Security == "reality" {
+			return fmt.Errorf("xray %s proxy cannot use reality", p.Protocol)
+		}
+		if p.Password != "" && p.Username == "" {
+			return fmt.Errorf("xray %s password needs a username", p.Protocol)
+		}
+		if p.HeaderType != "" && p.HeaderType != "none" {
+			return fmt.Errorf("xray %s proxy has no tcp header", p.Protocol)
+		}
+		if p.Combo != nil {
+			return fmt.Errorf("xray %s is already the proxy: combo cannot chain on it", p.Protocol)
+		}
+	}
+	if p.Protocol == "socks4" {
+		if p.Security != "none" {
+			return errors.New("xray socks4 proxy cannot use TLS")
+		}
+		if p.Password != "" {
+			return errors.New("xray socks4 has no password (user ID only)")
+		}
+		if p.Fragment != "" || p.FinalMaskRaw != "" || p.FinalMask != nil || p.MuxEnabled || p.Mux != nil {
+			return errors.New("xray socks4 proxy does not support fragment/finalmask/mux")
+		}
+		// Core has no SOCKS4 outbound: freedom outbound chained
+		// through the combo relay, which speaks SOCKS4 to the
+		// proxy. Protocol stays "socks4" so DNS routing /
+		// forwarder (gated on != freedom) still apply.
+		p.Combo = &comboConfig{
+			Mode: "socks4", ProxyHost: p.Address,
+			ProxyPort: p.Port, ProxyUser: p.Username,
+		}
+		p.ComboVia = "relay"
 	}
 	for _, jf := range []struct{ name, v string }{
 		{"headers", p.HeadersRaw}, {"extra", p.Extra},
@@ -637,7 +718,9 @@ func buildXrayConfig(p *xrayProfile) (map[string]any, error) {
 				settings["UoTVersion"] = p.UoTVersion
 			}
 		}
-	case "socks":
+	case "socks", "http":
+		// Flat shape both core confs accept (address/port/
+		// user/pass); https proxy = security tls stream.
 		settings["address"] = p.Address
 		settings["port"] = p.Port
 		if p.Username != "" {
@@ -646,11 +729,49 @@ func buildXrayConfig(p *xrayProfile) (map[string]any, error) {
 		if p.Password != "" {
 			settings["pass"] = p.Password
 		}
-		if p.UoT {
+		if p.Protocol == "socks" && p.UoT {
 			settings["uot"] = true
 			if p.UoTVersion > 0 {
 				settings["UoTVersion"] = p.UoTVersion
 			}
+		}
+		if p.Protocol == "http" && len(p.Headers) > 0 {
+			h := map[string]any{}
+			for k, v := range p.Headers {
+				h[k] = v
+			}
+			settings["headers"] = h
+		}
+	case "socks4":
+		// freedom outbound (see validate): no settings, the
+		// relay chain below carries every TCP dial via SOCKS4.
+		// UDP has no SOCKS4 path and fails in the chain, never
+		// leaks direct.
+	case "wireguard":
+		peer := map[string]any{
+			"publicKey": p.WgPeerPublicKey,
+			"endpoint":  net.JoinHostPort(p.Address, strconv.Itoa(p.Port)),
+		}
+		if p.WgPreSharedKey != "" {
+			peer["preSharedKey"] = p.WgPreSharedKey
+		}
+		if p.WgKeepAlive > 0 {
+			peer["keepAlive"] = p.WgKeepAlive
+		}
+		if len(p.WgAllowedIPs) > 0 {
+			peer["allowedIPs"] = p.WgAllowedIPs
+		}
+		settings["secretKey"] = p.WgSecretKey
+		settings["noKernelTun"] = true // Android: userspace only
+		settings["peers"] = []any{peer}
+		if len(p.WgLocalAddress) > 0 {
+			settings["address"] = p.WgLocalAddress
+		}
+		if p.WgMtu > 0 {
+			settings["mtu"] = p.WgMtu
+		}
+		if len(p.WgReserved) == 3 {
+			settings["reserved"] = p.WgReserved
 		}
 	case "hysteria":
 		settings["version"] = 2
@@ -663,7 +784,7 @@ func buildXrayConfig(p *xrayProfile) (map[string]any, error) {
 	if network == "xhttp" {
 		network = "splithttp"
 	}
-	if p.Protocol != "freedom" {
+	if p.Protocol != "freedom" && p.Protocol != "wireguard" {
 		stream["network"] = network
 		switch p.Transport {
 		case "tcp":
@@ -837,9 +958,13 @@ func buildXrayConfig(p *xrayProfile) (map[string]any, error) {
 		stream["finalmask"] = fm
 	}
 
+	outboundProtocol := p.Protocol
+	if outboundProtocol == "socks4" {
+		outboundProtocol = "freedom"
+	}
 	proxy := map[string]any{
 		"tag":      "proxy",
-		"protocol": p.Protocol,
+		"protocol": outboundProtocol,
 		"settings": settings,
 	}
 	if p.Protocol != "freedom" {

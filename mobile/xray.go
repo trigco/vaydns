@@ -486,6 +486,12 @@ func (p *xrayProfile) validate() error {
 		if p.Combo != nil {
 			return fmt.Errorf("xray %s is already the proxy: combo cannot chain on it", p.Protocol)
 		}
+		if p.Protocol != "http" && (len(p.Username) > 255 || len(p.Password) > 255) {
+			return fmt.Errorf("xray %s username/password too long (max 255 bytes)", p.Protocol)
+		}
+		if p.MuxEnabled || p.Mux != nil || p.UoT {
+			return fmt.Errorf("xray %s proxy does not support mux/uot", p.Protocol)
+		}
 	}
 	if p.Protocol == "socks4" {
 		if p.Security != "none" {

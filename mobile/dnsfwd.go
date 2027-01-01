@@ -18,6 +18,9 @@ package mobile
 // forwarder: routing sends it straight to the proxy outbound.
 
 import (
+	"bytes"
+	"crypto/tls"
+	"encoding/base64"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -223,7 +226,7 @@ func (f *dnsForwarder) answer(udp *net.UDPConn, pkt []byte) {
 		return
 	}
 	query := pkt[headerLen:]
-	resp, err := f.queryTcp(query)
+	resp, err := f.queryAny(query)
 	if err != nil || len(resp) == 0 {
 		return
 	}
@@ -250,7 +253,132 @@ func socksUdpHeaderLen(pkt []byte) (int, bool) {
 	return 0, false
 }
 
-func (f *dnsForwarder) queryTcp(query []byte) ([]byte, error) {
+func (f *dnsForwarder) queryAny(query []byte) ([]byte, error) {
+	// Plain SOCKS proxies often block :53 egress; try alt
+	// resolver, then DoH over 443 through the same tunnel.
+	targets := []string{f.resolver, "1.1.1.1:53", "8.8.8.8:53"}
+	seen := map[string]bool{}
+	var lastErr error
+	for _, t := range targets {
+		if seen[t] {
+			continue
+		}
+		seen[t] = true
+		resp, err := f.queryTcpTo(query, t)
+		if err == nil && len(resp) > 0 {
+			return resp, nil
+		}
+		lastErr = err
+	}
+	if resp, err := f.queryDoh(query); err == nil && len(resp) > 0 {
+		return resp, nil
+	} else if err != nil {
+		lastErr = err
+	}
+	return nil, lastErr
+}
+
+func (f *dnsForwarder) socksConnect(host string, port int) (net.Conn, error) {
+	c, err := net.DialTimeout("tcp", f.socksAddr, 5*time.Second)
+	if err != nil {
+		return nil, err
+	}
+	_ = c.SetDeadline(time.Now().Add(8 * time.Second))
+	if _, err := c.Write([]byte{5, 1, 0}); err != nil {
+		c.Close()
+		return nil, err
+	}
+	greet := make([]byte, 2)
+	if _, err := io.ReadFull(c, greet); err != nil || greet[1] != 0 {
+		c.Close()
+		return nil, errors.New("dns fwd socks greeting")
+	}
+	ip := net.ParseIP(host)
+	var req []byte
+	if ip != nil && ip.To4() != nil {
+		req = append([]byte{5, 1, 0, 1}, ip.To4()...)
+	} else if ip != nil {
+		req = append([]byte{5, 1, 0, 4}, ip.To16()...)
+	} else {
+		req = []byte{5, 1, 0, 3, byte(len(host))}
+		req = append(req, host...)
+	}
+	req = append(req, byte(port>>8), byte(port))
+	if _, err := c.Write(req); err != nil {
+		c.Close()
+		return nil, err
+	}
+	head := make([]byte, 4)
+	if _, err := io.ReadFull(c, head); err != nil || head[1] != 0 {
+		c.Close()
+		return nil, errors.New("dns fwd socks connect")
+	}
+	if err := skipSocksAddr(c, head[3]); err != nil {
+		c.Close()
+		return nil, err
+	}
+	return c, nil
+}
+
+func (f *dnsForwarder) queryDoh(query []byte) ([]byte, error) {
+	raw, err := f.socksConnect("1.1.1.1", 443)
+	if err != nil {
+		return nil, err
+	}
+	defer raw.Close()
+	tc := tls.Client(raw, &tls.Config{ServerName: "cloudflare-dns.com", MinVersion: tls.VersionTLS12})
+	_ = tc.SetDeadline(time.Now().Add(8 * time.Second))
+	if err := tc.Handshake(); err != nil {
+		return nil, err
+	}
+	body := base64.RawURLEncoding.EncodeToString(query)
+	req := "GET /dns-query?dns=" + body + " HTTP/1.1\r\nHost: cloudflare-dns.com\r\nAccept: application/dns-message\r\nConnection: close\r\n\r\n"
+	if _, err := io.WriteString(tc, req); err != nil {
+		return nil, err
+	}
+	data, err := io.ReadAll(io.LimitReader(tc, 65536))
+	if err != nil {
+		return nil, err
+	}
+	idx := bytes.Index(data, []byte("\r\n\r\n"))
+	if idx < 0 {
+		return nil, errors.New("doh bad response")
+	}
+	head, resp := string(data[:idx]), data[idx+4:]
+	if !bytes.Contains([]byte(head), []byte(" 200")) {
+		return nil, errors.New("doh status")
+	}
+	// Chunked transfer: strip chunk framing if present.
+	if bytes.Contains(bytes.ToLower([]byte(head)), []byte("transfer-encoding: chunked")) {
+		var out []byte
+		for len(resp) > 0 {
+			nl := bytes.Index(resp, []byte("\r\n"))
+			if nl < 0 {
+				break
+			}
+			var size int
+			if _, err := fmt.Sscanf(string(resp[:nl]), "%x", &size); err != nil || size == 0 {
+				break
+			}
+			resp = resp[nl+2:]
+			if size > len(resp) {
+				size = len(resp)
+			}
+			out = append(out, resp[:size]...)
+			resp = resp[size:]
+			if len(resp) >= 2 {
+				resp = resp[2:]
+			}
+		}
+		resp = out
+	}
+	if len(resp) < 12 {
+		return nil, errors.New("doh short")
+	}
+	return resp, nil
+}
+
+func (f *dnsForwarder) queryTcpTo(query []byte, target string) ([]byte, error) {
 	c, err := net.DialTimeout("tcp", f.socksAddr, 5*time.Second)
 	if err != nil {
 		return nil, err
@@ -264,7 +392,7 @@ func (f *dnsForwarder) queryTcp(query []byte) ([]byte, error) {
 	if _, err := io.ReadFull(c, greet); err != nil || greet[1] != 0 {
 		return nil, errors.New("dns fwd socks greeting")
 	}
-	host, portStr, err := net.SplitHostPort(f.resolver)
+	host, portStr, err := net.SplitHostPort(target)
 	if err != nil {
 		return nil, err
 	}

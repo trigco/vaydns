@@ -249,3 +249,34 @@ func TestWireGuardKeypair(t *testing.T) {
 		t.Fatal("priv == pub")
 	}
 }
+
+// Raw mode (Xray over DNSTT/SlowDNS): bytes must reach the
+// fixed upstream untouched — no SOCKS greeting in front.
+func TestComboRawPassthrough(t *testing.T) {
+	addr, closeFn := echoServer(t)
+	defer closeFn()
+	host, portStr, _ := net.SplitHostPort(addr)
+	var port int
+	fmt.Sscanf(portStr, "%d", &port)
+	cfg := comboConfig{Mode: "raw", ProxyHost: host, ProxyPort: port}
+	if err := cfg.validate(); err != nil {
+		t.Fatal(err)
+	}
+	c, err := comboDial(cfg, "example.invalid", 443)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	msg := "GET /vless HTTP/1.1\r\nHost: x\r\n\r\n"
+	_ = c.SetDeadline(time.Now().Add(5 * time.Second))
+	if _, err := io.WriteString(c, msg); err != nil {
+		t.Fatal(err)
+	}
+	buf := make([]byte, len(msg))
+	if _, err := io.ReadFull(c, buf); err != nil {
+		t.Fatal(err)
+	}
+	if string(buf) != msg {
+		t.Fatalf("raw stream altered: %q", buf)
+	}
+}

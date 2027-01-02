@@ -71,7 +71,7 @@ type comboConfig struct {
 // validate checks a combo config (shared by relay and pre-dialer).
 func (cfg *comboConfig) validate() error {
 	switch cfg.Mode {
-	case "direct-payload", "http-connect", "connect-payload", "socks5", "socks4":
+	case "direct-payload", "http-connect", "connect-payload", "socks5", "socks4", "raw":
 	default:
 		return fmt.Errorf("combo mode %q not supported", cfg.Mode)
 	}
@@ -396,6 +396,15 @@ func comboDial(cfg comboConfig, host string, port int) (net.Conn, error) {
 			return nil, err
 		}
 		return c, nil
+	case "raw":
+		// Raw fixed-upstream forward (DNSTT/SlowDNS): the
+		// tunnel already lands on the one upstream the
+		// provider configured (the Xray listener itself).
+		// Return the stream untouched — no SOCKS greeting,
+		// no CONNECT; target host/port are the upstream's
+		// business, not ours. Speaking SOCKS5 here was why
+		// Xray over SlowDNS never connected.
+		return dialProxy()
 	case "socks4":
 		c, err := dialProxy()
 		if err != nil {
